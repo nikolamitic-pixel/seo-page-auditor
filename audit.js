@@ -733,7 +733,7 @@
         }
         renderPanel();
       };
-      usableUrls.slice(0, 8).forEach(function (u) {
+      usableUrls.forEach(function (u) {
         var img = new Image();
         img.onload = function () { if (img.naturalWidth && img.naturalHeight) sizes.push({ w: img.naturalWidth, h: img.naturalHeight, url: u }); done(); };
         img.onerror = function () { done(); };   // the HEAD fetch already reports a favicon that doesn't exist
@@ -1187,7 +1187,7 @@
     });
     var same = targets.filter(function (t) { try { return new URL(t.url).origin === LOC.origin; } catch (e) { return false; } });
     var cross = targets.filter(function (t) { return same.indexOf(t) === -1; });
-    var toCheck = same.slice(0, 12);
+    var toCheck = same.slice(0, 100);   // 26.11.2026: all versions (was: first 12); 100 is a safety cap, reported below
     var broken = [], noReturn = [], nonCanon = [], failed = [];
     var finish = function () {
       if (broken.length) {
@@ -1224,7 +1224,7 @@
     };
     if (!toCheck.length) { finish(); return; }
     var left = toCheck.length;
-    toCheck.forEach(function (t) {
+    runLimited(toCheck, 4, function (t, slotDone) {
       fetch(t.url, { cache: 'no-store', credentials: 'same-origin' }).then(function (r) {
         if (!r.ok) { broken.push(t.lang + ' → ' + t.url + ' — HTTP ' + r.status); return null; }
         if (r.redirected && pageKey(r.url) !== t.key) { broken.push(t.lang + ' → ' + t.url + ' — redirects to ' + r.url); return null; }
@@ -1236,7 +1236,7 @@
         if (!back) noReturn.push(t.lang + ' → ' + t.url);
         var c = canonicalLinks(d).filter(inHeadOf(d))[0];
         if (c) { var ckey = pageKey(c.getAttribute('href') || '', t.url); if (ckey && ckey !== t.key) nonCanon.push(t.lang + ' → ' + t.url + ' (canonical: ' + c.getAttribute('href') + ')'); }
-      }).catch(function () { failed.push(t.url); }).then(function () { if (--left === 0) finish(); });
+      }).catch(function () { failed.push(t.url); }).then(function () { slotDone(); if (--left === 0) finish(); });
     });
   }
 
@@ -1264,17 +1264,30 @@
       if (!byUrl[u]) { byUrl[u] = []; order.push(u); }
       byUrl[u].push(img);
     });
-    var urls = order.slice(0, 150);
+    // 26.11.2026: every distinct image URL (was: first 150, the rest silently skipped). An image the page itself has already
+    // loaded (complete, naturalWidth > 0) is proven to load — no extra request. The others (lazy images not loaded yet,
+    // images that failed) are requested, 6 at a time. A probe with no answer in 20 s is "unknown": reported as not
+    // checked, never counted as loading.
+    var IMG_CAP = 600;
+    var urls = order.slice(0, IMG_CAP);
+    if (order.length > IMG_CAP) reportCheckSkipped('Broken image check for some images', ['only the first ' + IMG_CAP + ' of ' + order.length + ' different image URLs were checked']);
     setCheckTotal(CK, urls.length);
     if (!urls.length) return;
-    var left = urls.length, broken = 0;
-    urls.forEach(function (u) {
+    var broken = 0, unknown = 0;
+    var toProbe = urls.filter(function (u) { return !byUrl[u].some(function (im) { return im.complete && im.naturalWidth > 0; }); });
+    var finishImgs = function () {
+      if (unknown) reportCheckSkipped('Broken image check for some images', [unknown + ' image(s) did not answer within 20 seconds']);
+      if (!broken) addSuccess({ check: CK, category: 'Images', title: 'All images load (' + (urls.length - unknown) + ' checked)', description: '', element: null });
+      renderPanel();
+    };
+    runLimited(toProbe, 6, function (u, slotDone) {
       auditPending++;
       var probe = new Image(), settled = false;
-      var end = function (ok) {
+      var end = function (res) {   // res: true = loads, false = broken, null = no answer
         if (settled) return;
         settled = true; auditPending--;
-        if (!ok) {
+        if (res === null) unknown++;
+        else if (!res) {
           broken++;
           var el = byUrl[u][0];
           addFinding({ check: CK, category: 'Images', severity: 'error', title: 'Image does not load (broken image)',
@@ -1282,16 +1295,13 @@
             why: 'The browser could not load this image file (it no longer exists, the URL is misspelled or the path is wrong), so visitors and Google see an empty spot.',
             fix: 'Replace the image: select it > Element settings panel > Image settings > Replace image (or fix the URL in the CMS field / custom code it comes from). Publish.', element: el });
         }
-        if (--left === 0) {
-          if (!broken) addSuccess({ check: CK, category: 'Images', title: 'All images load (' + urls.length + ' checked)', description: '', element: null });
-          renderPanel();
-        }
+        slotDone();
       };
       probe.onload = function () { end(true); };
       probe.onerror = function () { end(false); };
-      setTimeout(function () { end(true); }, 20000);   // no answer in 20 s: not reported (unknown, not broken)
+      setTimeout(function () { end(null); }, 20000);
       probe.src = u;
-    });
+    }, finishImgs);
   }
 
   // B9 / B10 / B12 — links: navigation Google can't crawl, internal nofollow, image links without alt text.
@@ -1314,7 +1324,7 @@
     });
     var anchors = Array.prototype.filter.call(document.querySelectorAll('a[href]'), function (a) { return !a.closest('#seo-audit-host'); });
     setCheckTotal('links.js', anchors.length + jsNav.length);
-    jsNav.slice(0, 30).forEach(function (x) {
+    jsNav.forEach(function (x) {
       addFinding({ check: 'links.js', category: 'Links', severity: 'warning', title: 'Navigation without a crawlable link (' + x.why + ')',
         description: '"' + (text(x.el) || x.el.getAttribute('aria-label') || '').slice(0, 60) + '" <' + elLabel(x.el) + '>' + (x.el.getAttribute('href') ? ' href="' + x.el.getAttribute('href').slice(0, 100) + '"' : '') + (x.el.getAttribute('onclick') ? ' onclick="' + x.el.getAttribute('onclick').slice(0, 100) + '"' : ''),
         why: 'Google can generally only follow a link that is an <a> element with an href; it can\'t reliably find URLs in elements without an href or in tags that act as links through scripts (for example <span href> or <a onclick>). The page behind this element may not be discovered through this link.',
@@ -1326,7 +1336,7 @@
     var internal = anchors.filter(function (a) { var h = hostnameOf(a.getAttribute('href') || ''); return h && isSameSite(h) && !/^(mailto|tel|javascript):/i.test(a.getAttribute('href')); });
     var nof = internal.filter(function (a) { return /(^|[\s,])nofollow([\s,]|$)/i.test(a.getAttribute('rel') || ''); });
     setCheckTotal('links.nofollow', internal.length);
-    nof.slice(0, 30).forEach(function (a) {
+    nof.forEach(function (a) {
       addFinding({ check: 'links.nofollow', category: 'Links', severity: 'warning', title: 'Internal link has rel="nofollow"',
         description: '"' + (text(a) || a.getAttribute('aria-label') || '').slice(0, 60) + '" → ' + (a.getAttribute('href') || '').slice(0, 120) + ' (rel="' + a.getAttribute('rel') + '")',
         why: 'Google generally doesn\'t follow links with nofollow; nofollow is meant for links you don\'t want associated with your site. On an internal link it holds back crawling of your own page — to keep a page out of search, use noindex or robots.txt instead.',
@@ -1341,7 +1351,7 @@
       return Array.prototype.every.call(a.querySelectorAll('img'), function (i) { return !(i.getAttribute('alt') || '').trim(); });
     });
     setCheckTotal('links.imgAlt', imgLinks.length);
-    noAlt.slice(0, 30).forEach(function (a) {
+    noAlt.forEach(function (a) {
       var img = a.querySelector('img');
       addFinding({ check: 'links.imgAlt', category: 'Links', severity: 'warning', title: 'Image link has no anchor text (image without alt)',
         description: '→ ' + (a.getAttribute('href') || '').slice(0, 120) + '\nimage: ' + ((img.currentSrc || img.getAttribute('src') || '').replace(/\?.*$/, '').split('/').pop() || '').slice(0, 80) + (a.getAttribute('aria-label') ? '\n(aria-label="' + a.getAttribute('aria-label').slice(0, 60) + '" helps screen readers, but Google uses the image alt as anchor text)' : ''),
@@ -1527,7 +1537,7 @@
   function collectParityUnits() {
     var out = [], seen = {}, KINDS = ['tab', 'accordion', 'dropdown', 'slider', 'menu'];
     var add = function (el, k, keyText, label) {
-      if (out.length >= 800 || el.closest('#seo-audit-host')) return;
+      if (el.closest('#seo-audit-host')) return;
       var key = normText(keyText);
       if (!key) return;
       if (k === 'txt') key = key.slice(0, 120);
@@ -1667,7 +1677,7 @@
         var dx = Math.max(b.x - a.cx, 0, a.cx - (b.x + b.w)), dy = Math.max(b.y - a.cy, 0, a.cy - (b.y + b.h));
         return Math.hypot(dx, dy) < 12;
       });
-      if (!clash || fails >= 40) return;
+      if (!clash) return;
       fails++;
       addFinding({ category: 'Mobile', severity: 'info', noScore: true, title: 'Tap target is too small and too close to another (' + Math.round(a.w) + 'x' + Math.round(a.h) + ' px)',
         description: '"' + (text(a.el) || a.el.getAttribute('aria-label') || a.el.getAttribute('title') || '').slice(0, 60) + '" <' + elLabel(a.el) + '>',
@@ -1755,7 +1765,7 @@
     // Visual-semantic mismatch (heuristic)
     var candidates = Array.prototype.slice.call(document.querySelectorAll('div, span, p')).filter(isVisible);
     var checked = 0;
-    for (var i = 0; i < candidates.length && checked < 400; i++) {
+    for (var i = 0; i < candidates.length; i++) {
       var el = candidates[i];
       var t = text(el);
       if (!t || t.length > 90 || el.children.length > 2) continue;
@@ -1904,7 +1914,7 @@
     //    "Lighthouse omits the image from its report if the potential savings are less than 8KiB" (IGNORE_THRESHOLD 8192).
     //    Lighthouse reports the saving against an AVIF estimate; here only the real WebP result is used (more conservative).
     var ENCODE_RULES = { jpeg: { type: 'image/jpeg', quality: 0.92, min: 4096 }, png: { type: 'image/webp', quality: 0.85, min: 8192 } };
-    var ENCODE_MAX_IMAGES = 80;
+    var ENCODE_MAX_IMAGES = 100000;   // 26.11.2026: every JPEG/PNG on the page (was: first 80); 2 at a time
     var encodeQueue = [], encodeSeen = {}, encodeRunning = 0;
     function queueEncodeCheck(src, el, kind) {
       if (encodeSeen[src] || Object.keys(encodeSeen).length >= ENCODE_MAX_IMAGES) return;
@@ -2277,6 +2287,21 @@
   // When a check that needs a network request can't be completed, say so (and why) instead of
   // silently showing nothing — the result is UNKNOWN, which is neither a pass nor a failure, so
   // it's an info note that doesn't affect the score (noScore).
+  // 26.11.2026: run async jobs over ALL items with at most `limit` at a time (no silent caps on how much of the page is
+  // checked; the limit only spreads the requests so the site isn't hit by dozens at once). fn(item, done).
+  function runLimited(items, limit, fn, allDone) {
+    var i = 0, active = 0, left = items.length;
+    if (!left) { if (allDone) allDone(); return; }
+    function start(it) {
+      var settled = false;   // one flag per job (a shared "var" flag let a finished job swallow another job's done())
+      var done = function () { if (settled) return; settled = true; active--; left--; if (!left) { if (allDone) allDone(); } else next(); };
+      try { fn(it, done); } catch (e) { done(); }
+    }
+    function next() {
+      while (active < limit && i < items.length) { active++; start(items[i++]); }
+    }
+    next();
+  }
   function reportCheckSkipped(what, reasons) {
     var uniq = [];
     (reasons || []).forEach(function (r) { if (uniq.indexOf(r) === -1) uniq.push(r); });
@@ -2609,15 +2634,20 @@
           fix: 'Replace it with descriptive text (e.g. "View pricing" instead of "click here").', element: a });
       }
 
-      if (href && !isEmpty && href.charAt(0) !== '#' && sameHost(href, LOC.hostname)) {
-        // One request per distinct URL: the same link repeated in the header, body and footer must not use up the 25-request limit.
-        var internalKey = '';
-        try { var iu = new URL(href, LOC.href); iu.hash = ''; internalKey = iu.href; } catch (e) {}
-        if (internalKey && internalKey !== LOC.href.replace(/#.*$/, '') && !internalSeen[internalKey]) {
-          internalSeen[internalKey] = true;
-          internalToCheck.push({ el: a, href: href });
-        }
-      }
+    });
+    // 26.11.2026: every internal link in the HTML is checked (visible or not — crawlers follow hidden links too), one request
+    // per distinct URL. Before, only the first 25 URLs were checked and the rest were silently skipped.
+    Array.prototype.forEach.call(document.querySelectorAll('a[href]'), function (a) {
+      if (a.closest('#seo-audit-host')) return;
+      var href = (a.getAttribute('href') || '').trim();
+      if (!href || href.charAt(0) === '#' || /^(javascript|mailto|tel|sms|data):/i.test(href) || !sameHost(href, LOC.hostname)) return;
+      var internalKey = '';
+      try { var iu = new URL(href, LOC.href); iu.hash = ''; internalKey = iu.href; } catch (e) {}
+      if (!internalKey || internalKey === LOC.href.replace(/#.*$/, '')) return;
+      if (internalSeen[internalKey]) { internalSeen[internalKey].count++; return; }
+      internalSeen[internalKey] = { count: 1 };
+      var visibleEl = isVisible(a);
+      internalToCheck.push({ el: a, href: internalKey, key: internalKey, visible: visibleEl });
     });
 
     ['links.nowhere', 'links.noText', 'links.generic'].forEach(function (id) { setCheckTotal(id, checkedLinkCount); });
@@ -2631,8 +2661,11 @@
       addSuccess({ category: 'Links', title: 'All links have visible text or an image', description: '', element: null });
     }
 
-    // 404 / redirect chain check for internal links (best-effort, limited count)
-    var toCheck = HEADLESS ? [] : internalToCheck.slice(0, 25);   // the per-device frames skip this (same on every device)
+    // 404 / error / redirect check for internal links. All distinct URLs, 4 requests at a time; a safety cap of 400 URLs is
+    // reported as "not checked" (never silent). The per-device frames skip this (same on every device).
+    var INTERNAL_LINK_CAP = 400;
+    var toCheck = HEADLESS ? [] : internalToCheck.slice(0, INTERNAL_LINK_CAP);
+    if (!HEADLESS && internalToCheck.length > INTERNAL_LINK_CAP) reportCheckSkipped('Internal link check (404 / redirects) for some links', ['only the first ' + INTERNAL_LINK_CAP + ' of ' + internalToCheck.length + ' different internal URLs were checked']);
     setCheckTotal('links.internal', toCheck.length);
     var linkCheckSettled = 0, linkCheckFailed = 0;
     var linkCheckProblemFound = false;
@@ -2641,7 +2674,8 @@
       if (linkCheckSettled === toCheck.length) {
         // Requests the browser blocked (CSP / network) prove nothing: never report them as "successful".
         if (linkCheckFailed === toCheck.length) reportCheckSkipped('Internal link check (404 / redirects)', [CSP_OR_NETWORK]);
-        else if (!linkCheckProblemFound) {
+        else if (linkCheckFailed) reportCheckSkipped('Internal link check (404 / redirects) for some links', [linkCheckFailed + ' of ' + toCheck.length + ' links: ' + CSP_OR_NETWORK]);
+        if (linkCheckFailed < toCheck.length && !linkCheckProblemFound) {
           var okCount = toCheck.length - linkCheckFailed;
           addSuccess({ category: 'Links', title: 'All checked internal links (' + okCount + ') return a successful response with no 404/redirect',
             description: '', element: null });
@@ -2649,14 +2683,39 @@
         }
       }
     }
-    toCheck.forEach(function (item) {
+    // HEAD first (only the status, nothing downloaded); an error answer is confirmed with GET, because some servers
+    // don't support HEAD properly.
+    function linkStatus(url) {
+      // 20 s per request: no answer = not checked (reported as such), never "fine".
+      var mk = function (method) {
+        var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+        var t = ctl ? setTimeout(function () { ctl.abort(); }, 20000) : null;
+        var opts = { method: method, redirect: 'manual', cache: 'no-store', credentials: 'same-origin' };
+        if (ctl) opts.signal = ctl.signal;
+        return fetch(url, opts).then(function (r) { if (t) clearTimeout(t); return r; }, function (e) { if (t) clearTimeout(t); throw e; });
+      };
+      return mk('HEAD').then(function (r) {
+        if (r.type === 'opaqueredirect' || r.status < 400) return r;
+        return mk('GET');
+      }, function () { return mk('GET'); });
+    }
+    runLimited(toCheck, 4, function (item, done) {
+      auditPending++;
+      var fin = function () { auditPending--; done(); };
       try {
-        fetch(item.href, { method: 'GET', redirect: 'manual' }).then(function (r) {
-          if (r.status === 404) {
+        linkStatus(item.href).then(function (r) {
+          var times = internalSeen[item.key] && internalSeen[item.key].count > 1 ? '\n(linked ' + internalSeen[item.key].count + ' times on this page)' : '';
+          if (r.status === 404 || r.status === 410) {
             linkCheckProblemFound = true;
             addFinding({ category: 'Links', severity: 'error', title: 'Internal link leads to a 404 page',
-              description: item.href, why: 'A broken internal link hurts both user experience and crawl efficiency.',
+              description: item.href + times, why: 'A broken internal link hurts both user experience and crawl efficiency.',
               fix: 'Fix the link, or restore/rename the target page.', element: item.el });
+            renderPanel();
+          } else if (r.status >= 400) {
+            linkCheckProblemFound = true;
+            addFinding({ category: 'Links', severity: 'error', title: 'Internal link returns an error (HTTP ' + r.status + ')',
+              description: item.href + times, why: 'The linked page answers with an error instead of the page, so visitors and crawlers who follow this link get nothing.',
+              fix: 'Open the URL to see what is wrong: fix the link, or the page it points to.', element: item.el });
             renderPanel();
           } else if (r.type === 'opaqueredirect' || (r.status >= 300 && r.status < 400)) {
             linkCheckProblemFound = true;
@@ -2667,8 +2726,8 @@
             renderPanel();
           }
           maybeReportLinkCheckSuccess();
-        }).catch(function () { linkCheckFailed++; maybeReportLinkCheckSuccess(); });
-      } catch (e) { linkCheckFailed++; maybeReportLinkCheckSuccess(); }
+        }).catch(function () { linkCheckFailed++; maybeReportLinkCheckSuccess(); }).then(fin, fin);
+      } catch (e) { linkCheckFailed++; maybeReportLinkCheckSuccess(); fin(); }
     });
   }
 
@@ -2814,7 +2873,7 @@
       return el.childNodes && Array.prototype.some.call(el.childNodes, function (n) { return n.nodeType === 3 && n.textContent.trim(); });
     });
     var families = {};
-    textEls.slice(0, 1500).forEach(function (el) {
+    textEls.forEach(function (el) {
       var ff = window.getComputedStyle(el).fontFamily;
       var primary = (ff || '').split(',')[0].replace(/["']/g, '').trim();
       if (primary) families[primary] = true;
@@ -5651,7 +5710,7 @@
       renderPanel();
       saveCurrentRun();
     }
-    setTimeout(finishAnalysis, 90000);
+    setTimeout(finishAnalysis, 300000);   // 26.11.2026: 300 s (was 90 s) — every link and image is now checked, and the banner must not disappear while results are still coming in
     analysis.step = 'perf';
     renderPanel();
     measureCWV(function () {
@@ -5672,7 +5731,7 @@
         (function poll() {
           if (auditPending === 0) calm++; else calm = 0;
           waited += 250;
-          if (calm >= 2 || waited >= 15000) return finishAnalysis();
+          if (calm >= 2 || waited >= 280000) return finishAnalysis();   // 26.11.2026: wait for every request (was: give up after 15 s); each request has its own timeout
           setTimeout(poll, 250);
         })();
       });
@@ -6224,6 +6283,16 @@
     "All links have visible text or an image": "Svi linkovi imaju vidljiv tekst ili sliku",
     "All checked internal links ({0}) return a successful response with no 404/redirect": "Svi provereni interni linkovi ({0}) vraćaju uspešan odgovor bez 404/redirect-a",
     "Internal link leads to a 404 page": "Interni link vodi na 404 stranicu",
+    "Internal link returns an error (HTTP {0})": "Interni link vraća grešku (HTTP {0})",
+    "The linked page answers with an error instead of the page, so visitors and crawlers who follow this link get nothing.": "Stranica na koju link vodi odgovara greškom umesto sadržajem, pa posetioci i crawleri koji prate link ne dobijaju ništa.",
+    "Open the URL to see what is wrong: fix the link, or the page it points to.": "Otvori URL da vidiš šta nije u redu: ispravi link ili stranicu na koju vodi.",
+    "(linked {0} times on this page)": "(link se ponavlja {0} puta na ovoj stranici)",
+    "Internal link check (404 / redirects) for some links": "Provera internih linkova (404 / redirekcije) za deo linkova",
+    "only the first {0} of {1} different internal URLs were checked": "provereno je samo prvih {0} od {1} različitih internih URL-ova",
+    "Broken image check for some images": "Provera polomljenih slika za deo slika",
+    "only the first {0} of {1} different image URLs were checked": "provereno je samo prvih {0} od {1} različitih URL-ova slika",
+    "{0} image(s) did not answer within 20 seconds": "{0} slika nije odgovorilo u roku od 20 sekundi",
+    "{0} of {1} links: {2}": "{0} od {1} linkova: {2}",
     "A broken internal link hurts both user experience and crawl efficiency.": "Pokvaren interni link šteti i korisničkom iskustvu i efikasnosti indeksiranja.",
     "Fix the link, or restore/rename the target page.": "Ispravi link ili vrati/preimenuj ciljnu stranicu.",
     "Internal link goes through a redirect": "Interni link prolazi kroz redirect",
