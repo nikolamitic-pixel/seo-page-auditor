@@ -3095,89 +3095,201 @@
     function vendorOf(list, host, src) { for (var i = 0; i < list.length; i++) { if (list[i].t(host, src)) return list[i]; } return null; }
     var CONSENT_HOST_RE = /(onetrust|cookielaw|cookieyes|termly|trustarc|quantcast|inmobi|cookie-script|cookiehub|cookiefirst|cookiechimp|ketchcdn|ketchjs|cookieinformation)/i;
     var syncOk = [], syncOkCount = 0;
-    var scripts = Array.prototype.slice.call(document.querySelectorAll('head script[src], body script[src]'));
-    var thirdPartyScriptCount = 0;
-    var blockingScriptFound = false;
-    var platformScriptFlagged = false;
-    scripts.forEach(function (s) {
-      var src = s.getAttribute('src');
-      var host = hostnameOf(src);
-      if (!host || host === LOC.hostname) return;
-      var isPlatform = isWebflowPlatformScript(host, src);
-      var notBlocking = s.async || s.defer || (s.getAttribute('type') || '').toLowerCase() === 'module';   // module scripts are deferred by default
-      var sv = vendorOf(SYNC_VENDORS, host, src);
-      if (sv) {
-        if (!notBlocking) { syncOkCount++; if (syncOk.indexOf(sv.name) === -1) syncOk.push(sv.name); return; }
-        if (sv.strict) {
-          addFinding({ category: 'Technical / crawlability', severity: 'warning',
-            title: 'Script that must load synchronously has async/defer (' + sv.name + ')',
-            description: src.slice(0, 200),
-            why: 'The provider requires this script to load synchronously, before the scripts it controls. With async or defer it can run too late: a consent manager may not block tracking before consent, and an A/B test may show the original page first.',
-            fix: 'Remove async/defer from this script and keep it at the top of the <head> (Site settings > Custom code > Head code), as the provider\'s installation guide says.',
-            element: s });
+    // 01.12.2026: only scripts that are in the page's original HTML. A script added later by JavaScript (Google Tag Manager,
+    // a consent manager, a chat loader) is never parser-blocking — it can't delay the first paint — and "defer" has no
+    // effect on it (the HTML standard applies defer only to scripts the parser inserts). Verified on honeybook.com/pricing:
+    // <script id="hs-script-loader" … src="//js-na2.hs-scripts.com/…"> is not in the HTML; GTM (GTM-5CZT6X) inserts it with
+    // appendChild after the page has loaded, so the old "add defer" advice was wrong. If the original HTML can't be read,
+    // every script is checked as before.
+    getRawDoc().then(function (raw) {
+      var rawSrcs = null;
+      if (raw && !raw.error && raw.doc) {
+        rawSrcs = {};
+        Array.prototype.forEach.call(raw.doc.querySelectorAll('script[src]'), function (rs) { var a = absUrl(rs.getAttribute('src') || ''); if (a) rawSrcs[a] = true; });
+      }
+      var injectedSkipped = 0, injectedList = [], vendorInRaw = {};
+      // 01.12.2026 (a, b): only scripts the browser actually downloads and runs. A <script> whose type is not JavaScript
+      // (e.g. type="text/plain" / "fs-cc" that consent tools use to hold a script until consent) is a "data block" in the
+      // HTML standard — never fetched or run; a nomodule script is skipped by every browser that supports modules.
+      var JS_TYPES = /^(|text\/javascript|application\/javascript|module|application\/ecmascript|application\/x-ecmascript|application\/x-javascript|text\/ecmascript|text\/javascript1\.[0-5]|text\/jscript|text\/livescript|text\/x-ecmascript|text\/x-javascript)$/;
+      function runsAsJs(el) { return JS_TYPES.test(String(el.getAttribute('type') || '').trim().toLowerCase().replace(/\s*;.*$/, '')) && !el.hasAttribute('nomodule'); }
+      if (raw && !raw.error && raw.doc) {
+        Array.prototype.forEach.call(raw.doc.querySelectorAll('script[src]'), function (rs) {
+          if (!runsAsJs(rs)) return;
+          var rsrc = rs.getAttribute('src') || '', rh = hostnameOf(rsrc);
+          var v = rh && vendorOf(SYNC_VENDORS, rh, rsrc);
+          if (v) vendorInRaw[v.name] = true;
+        });
+      }
+      var dwText = '';   // inline scripts in the HTML that use document.write (their scripts are parser-inserted, see (d) below)
+      if (raw && !raw.error && raw.doc) Array.prototype.forEach.call(raw.doc.querySelectorAll('script:not([src])'), function (rs) { var c = rs.textContent || ''; if (/document\.write(ln)?\s*\(/.test(c)) dwText += '\n' + c; });
+      var scripts = Array.prototype.slice.call(document.querySelectorAll('head script[src], body script[src]')).filter(runsAsJs);
+      var thirdPartyScriptCount = 0;
+      var blockingScriptFound = false;
+      var platformScriptFlagged = false;
+      scripts.forEach(function (s) {
+        var src = s.getAttribute('src');
+        var host = hostnameOf(src);
+        if (!host) return;
+        var ownDomain = host === LOC.hostname;   // 01.12.2026 (c): a sync script from the site's own domain blocks just the same
+        if (rawSrcs && !rawSrcs[absUrl(src)]) {
+          // Added by JavaScript after load (GTM, a consent tool, a widget loader): not render-blocking, defer would do nothing.
+          if (dwText && dwText.indexOf(host) > -1) return;   // written with document.write while parsing: reported by (d)
+          injectedSkipped++;
+          if (injectedList.indexOf(host) === -1) injectedList.push(host);
+          // ...but some tools must NOT be installed that way (their docs: synchronous, first in <head>, not via a tag manager).
+          var iv = vendorOf(SYNC_VENDORS, host, src);
+          if (iv && iv.strict && !vendorInRaw[iv.name]) {
+            vendorInRaw[iv.name] = true;   // one finding per tool
+            addFinding({ category: 'Technical / crawlability', severity: 'warning',
+              title: 'Script that must load synchronously is added by JavaScript (' + iv.name + ')',
+              description: src.slice(0, 200),
+              why: 'The provider requires this script to be in the page\'s HTML, loading synchronously at the top of the <head>, before the scripts it controls. Here it is added later by JavaScript (usually a tag manager such as Google Tag Manager), so it runs after other scripts may already have started: a consent manager may not block tracking before consent, and an A/B test may show the original page first.',
+              fix: 'Remove it from the tag manager and paste the provider\'s snippet at the very top of Site settings > Custom code > Head code, without async/defer, as the provider\'s installation guide says. Publish.',
+              ownerNote: 'The tag manager has to be changed by whoever manages it (e.g. the Google Tag Manager container), and the snippet added to Webflow Custom Code.',
+              element: s });
+          } else if (/mutiny/i.test(host) && !vendorInRaw.Mutiny) {
+            vendorInRaw.Mutiny = true;
+            addFinding({ category: 'Technical / crawlability', severity: 'warning',
+              title: 'Script that must load synchronously is added by JavaScript (Mutiny)',
+              description: src.slice(0, 200),
+              why: 'Mutiny\'s installation guide says its client code shouldn\'t be installed through a tag manager; here it is added later by JavaScript, so personalized content can appear late or flicker.',
+              fix: 'Remove it from the tag manager and add Mutiny\'s client code directly in Site settings > Custom code > Head code, as Mutiny\'s guide says. Publish.',
+              ownerNote: 'The tag manager has to be changed by whoever manages it (e.g. the Google Tag Manager container), and the snippet added to Webflow Custom Code.',
+              element: s });
+          }
+          return;
         }
-        return;
-      }
-      if (!isPlatform) thirdPartyScriptCount++;
-      if (notBlocking) return;
-      var cv = vendorOf(CHOICE_VENDORS, host, src);
-      if (cv) {
-        addFinding({ category: 'Technical / crawlability', severity: 'info', noScore: true,
-          title: 'A/B testing script loads synchronously (' + cv.name + ')',
-          description: src.slice(0, 200),
-          why: 'This A/B testing tool can be installed either way: synchronously (no flicker, but it delays the first paint) or asynchronously with the provider\'s anti-flicker snippet (faster first paint, but the original page can show briefly). Synchronous is a valid choice when flicker is not acceptable, so this does not affect the score.',
-          fix: 'Keep it if flicker is not acceptable; otherwise switch to the provider\'s asynchronous snippet with anti-flicker.',
-          element: s });
-        return;
-      }
+        var isPlatform = isWebflowPlatformScript(host, src);
+        var notBlocking = s.async || s.defer || (s.getAttribute('type') || '').toLowerCase() === 'module';   // module scripts are deferred by default
+        var sv = vendorOf(SYNC_VENDORS, host, src);
+        if (sv) {
+          if (!notBlocking) { syncOkCount++; if (syncOk.indexOf(sv.name) === -1) syncOk.push(sv.name); return; }
+          if (sv.strict) {
+            addFinding({ category: 'Technical / crawlability', severity: 'warning',
+              title: 'Script that must load synchronously has async/defer (' + sv.name + ')',
+              description: src.slice(0, 200),
+              why: 'The provider requires this script to load synchronously, before the scripts it controls. With async or defer it can run too late: a consent manager may not block tracking before consent, and an A/B test may show the original page first.',
+              fix: 'Remove async/defer from this script and keep it at the top of the <head> (Site settings > Custom code > Head code), as the provider\'s installation guide says.',
+              element: s });
+          }
+          return;
+        }
+        if (!isPlatform && !ownDomain) thirdPartyScriptCount++;
+        if (notBlocking) return;
+        var cv = vendorOf(CHOICE_VENDORS, host, src);
+        if (cv) {
+          addFinding({ category: 'Technical / crawlability', severity: 'info', noScore: true,
+            title: 'A/B testing script loads synchronously (' + cv.name + ')',
+            description: src.slice(0, 200),
+            why: 'This A/B testing tool can be installed either way: synchronously (no flicker, but it delays the first paint) or asynchronously with the provider\'s anti-flicker snippet (faster first paint, but the original page can show briefly). Synchronous is a valid choice when flicker is not acceptable, so this does not affect the score.',
+            fix: 'Keep it if flicker is not acceptable; otherwise switch to the provider\'s asynchronous snippet with anti-flicker.',
+            element: s });
+          return;
+        }
 
-      var inHead = !!s.closest('head');
-      var isConsent = CONSENT_HOST_RE.test(host);
-      var isCloudflare = /(^|\.)cloudflareinsights\.com$/.test(host);
-      var current = '<script src="' + src + '"></script>';
-      var suggested = '<script src="' + src + '" defer></script>';
-      var finding = {
-        category: 'Technical / crawlability',
-        severity: (inHead && !isPlatform && !isConsent) ? 'error' : 'info',
-        title: 'Third-party script without async/defer (' + host + ')',
-        description: 'Current:\n' + current + '\n\nSuggested:\n' + suggested,
-        // Dedicated field (11.08.2026) for the "Copy suggested code" button — separate from
-        // `fix` (a prose recommendation) and from `description` (the human-readable
-        // Current/Suggested comparison shown in the panel), so the copy action grabs just
-        // the ready-to-paste <script> tag, not the "Current:"/"Suggested:" labels around it.
-        suggestedCode: suggested,
-        why: 'A <script> in the <head> without defer or async blocks the first paint of the page until it has been downloaded and run.' +
-          (inHead ? '' : ' This one sits at the end of <body>, where it blocks very little (it mostly delays DOMContentLoaded), so it is only a minor note.'),
-        fix: 'Add the "defer" attribute (recommended for scripts where execution order/DOM readiness matters — most chat widgets and tracking pixels) or "async" (for fully independent scripts). Even better: move the script out of the <head> to Page settings > Custom code > Before </body> tag (site-wide: Site settings > Custom code tab > Footer code) — scripts before the closing </body> tag don\'t block the first paint.',
-        element: s };
-      if (isPlatform) {
-        platformScriptFlagged = true;
-        finding.title = 'Webflow platform script without async/defer (' + host + ')';
-        finding.description = src.replace(/\?.*$/, '').slice(0, 140);
-        delete finding.suggestedCode;
-        finding.why = 'This script is added automatically by Webflow to every published page (jQuery / the generated site JavaScript) and sits at the end of <body>.';
-        finding.fix = 'No action needed — Webflow does not let you change its attributes.';
-        finding.ownerNote = 'Added by the Webflow platform itself — there is no option in the Designer or in Custom Code to change it. Not counted in the optimization score.';
-        finding.noScore = true;
-      } else if (isCloudflare) {
-        blockingScriptFound = true;
-        finding.ownerNote = 'Needs access to Cloudflare (or whoever manages the CDN / reverse proxy in front of the site) — it is not part of the Webflow project, so it can\'t be changed from there.';
-      } else if (isConsent) {
-        blockingScriptFound = true;
-        finding.why = 'Cookie-consent managers are usually loaded synchronously on purpose, so they can run before any tracking script. Check the provider\'s documentation before adding async/defer.';
-        finding.fix = 'Usually leave as is. Only change it if the provider\'s docs say deferring is supported.';
-      } else {
-        blockingScriptFound = true;
-        if (!inHead) finding.ownerNote = 'If this script is not in the project\'s Custom Code, it is most likely loaded by a tag manager (e.g. Google Tag Manager) or injected by a reverse proxy — then it has to be changed there, by whoever manages that platform.';
+        var inHead = !!s.closest('head');
+        var isConsent = CONSENT_HOST_RE.test(host);
+        var isCloudflare = /(^|\.)cloudflareinsights\.com$/.test(host);
+        var current = '<script src="' + src + '"></script>';
+        var suggested = '<script src="' + src + '" defer></script>';
+        var finding = {
+          category: 'Technical / crawlability',
+          severity: (inHead && !isPlatform && !isConsent) ? 'error' : 'info',
+          title: (ownDomain ? 'Script without async/defer (' : 'Third-party script without async/defer (') + host + ')',
+          description: 'Current:\n' + current + '\n\nSuggested:\n' + suggested,
+          // Dedicated field (11.08.2026) for the "Copy suggested code" button — separate from
+          // `fix` (a prose recommendation) and from `description` (the human-readable
+          // Current/Suggested comparison shown in the panel), so the copy action grabs just
+          // the ready-to-paste <script> tag, not the "Current:"/"Suggested:" labels around it.
+          suggestedCode: suggested,
+          why: 'A <script> in the <head> without defer or async blocks the first paint of the page until it has been downloaded and run.' +
+            (inHead ? '' : ' This one sits at the end of <body>, where it blocks very little (it mostly delays DOMContentLoaded), so it is only a minor note.'),
+          fix: 'Add the "defer" attribute (recommended for scripts where execution order/DOM readiness matters — most chat widgets and tracking pixels) or "async" (for fully independent scripts). Even better: move the script out of the <head> to Page settings > Custom code > Before </body> tag (site-wide: Site settings > Custom code tab > Footer code) — scripts before the closing </body> tag don\'t block the first paint.',
+          element: s };
+        if (isPlatform) {
+          platformScriptFlagged = true;
+          finding.title = 'Webflow platform script without async/defer (' + host + ')';
+          finding.description = src.replace(/\?.*$/, '').slice(0, 140);
+          delete finding.suggestedCode;
+          finding.why = 'This script is added automatically by Webflow to every published page (jQuery / the generated site JavaScript) and sits at the end of <body>.';
+          finding.fix = 'No action needed — Webflow does not let you change its attributes.';
+          finding.ownerNote = 'Added by the Webflow platform itself — there is no option in the Designer or in Custom Code to change it. Not counted in the optimization score.';
+          finding.noScore = true;
+        } else if (isCloudflare) {
+          blockingScriptFound = true;
+          finding.ownerNote = 'Needs access to Cloudflare (or whoever manages the CDN / reverse proxy in front of the site) — it is not part of the Webflow project, so it can\'t be changed from there.';
+        } else if (isConsent) {
+          blockingScriptFound = true;
+          finding.why = 'Cookie-consent managers are usually loaded synchronously on purpose, so they can run before any tracking script. Check the provider\'s documentation before adding async/defer.';
+          finding.fix = 'Usually leave as is. Only change it if the provider\'s docs say deferring is supported.';
+        } else {
+          blockingScriptFound = true;
+          // 01.12.2026: only scripts from the page's HTML get here, so a tag manager can't be the source.
+          finding.ownerNote = 'This script is written in the page\'s HTML: it comes from Custom Code (Page settings or Site settings > Custom code), a Webflow App / integration, or a reverse proxy / CDN that edits the HTML. If it isn\'t in the project\'s Custom Code, whoever manages that app or proxy has to change it.';
+        }
+        addFinding(finding);
+      });
+      if (syncOk.length) {
+        addSuccess({ category: 'Technical / crawlability', title: 'Loaded synchronously, as the provider requires: ' + syncOk.join(', '), description: '', element: null });
       }
-      addFinding(finding);
+      if (injectedSkipped) {
+        addFinding({ category: 'Technical / crawlability', severity: 'info', noScore: true,
+          title: 'Scripts added by JavaScript after the page loaded (' + injectedSkipped + ')',
+          description: injectedList.slice(0, 20).join('\n') + (injectedList.length > 20 ? '\n… +' + (injectedList.length - 20) : ''),
+          why: 'These scripts are not in the page\'s HTML: a tag manager (e.g. Google Tag Manager), a consent tool or another script adds them later. They don\'t block the first paint and async/defer would change nothing, so they are not checked for that. How much they slow the page down is part of the LCP / CLS / INP measurements.',
+          fix: 'Nothing to change for async/defer. To remove or change one of them, do it where it is added (usually the tag manager).', element: null });
+      }
+      // 01.12.2026 (d): an inline script in the HTML that writes a <script> with document.write. A script written that way
+      // while the page is being parsed is parser-inserted and blocks the page like a <script> in the HTML.
+      if (raw && !raw.error && raw.doc) {
+        var dwFound = 0;
+        Array.prototype.forEach.call(raw.doc.querySelectorAll('script:not([src])'), function (rs) {
+          if (!runsAsJs(rs)) return;
+          var code = rs.textContent || '';
+          if (!/document\.write(ln)?\s*\(/.test(code) || !/<\\?\/?script|['"]script['"]|<scr['"]/i.test(code)) return;
+          dwFound++;
+          var inHeadRaw = !!rs.closest('head');
+          var liveEl = null;
+          try { liveEl = Array.prototype.filter.call(document.querySelectorAll('script:not([src])'), function (ls) { return (ls.textContent || '') === code; })[0] || null; } catch (e) {}
+          addFinding({ category: 'Technical / crawlability', severity: inHeadRaw ? 'warning' : 'info',
+            title: 'Script added with document.write (blocks the page)',
+            description: code.replace(/\s+/g, ' ').trim().slice(0, 220),
+            why: 'This inline script writes a <script> into the page with document.write while the page is loading. A script written that way blocks the page exactly like a <script> without async/defer' + (inHeadRaw ? ' in the <head>, so the first paint waits for it.' : '; this one is in the <body>, so it mostly delays the rest of the page.') + ' Browsers may even skip such scripts on slow connections.',
+            fix: 'Replace the snippet with the provider\'s current embed code (normally a <script async src="…">), in Site settings > Custom code or the page\'s Custom code. Publish.',
+            element: liveEl || null });
+        });
+        if (dwFound) blockingScriptFound = true;
+      }
+      // 01.12.2026 (e): stylesheets from other servers in the <head> of the HTML. A stylesheet blocks the first paint until it
+      // is downloaded. Webflow's own site CSS (website-files.com …/css/) can't be changed and is skipped; so are stylesheets
+      // that don't apply to the screen yet (media="print" etc.) or are disabled.
+      if (raw && !raw.error && raw.doc) {
+        var cssCount = 0;
+        Array.prototype.forEach.call(raw.doc.querySelectorAll('head link[rel~="stylesheet" i][href]'), function (ln) {
+          if (ln.hasAttribute('disabled') || /(^|\s)alternate(\s|$)/i.test(ln.getAttribute('rel') || '')) return;
+          var media = (ln.getAttribute('media') || '').trim();
+          try { if (media && !window.matchMedia(media).matches) return; } catch (e) {}
+          var href = ln.getAttribute('href') || '', h = hostnameOf(href);
+          if (!h || h === LOC.hostname) return;
+          if (/(^|\.)website-files\.com$/.test(h) || /(^|\.)webflow\.(com|io)$/.test(h)) return;   // Webflow's own CSS
+          cssCount++;
+          var liveLn = null;
+          try { liveLn = Array.prototype.filter.call(document.querySelectorAll('link[rel~="stylesheet" i][href]'), function (l) { return absUrl(l.getAttribute('href') || '') === absUrl(href); })[0] || null; } catch (e) {}
+          addFinding({ category: 'Technical / crawlability', severity: 'info',
+            title: 'Stylesheet from another server blocks the first paint (' + h + ')',
+            description: href.slice(0, 200),
+            why: 'A stylesheet in the <head> makes the browser wait until it is downloaded before showing the page. A stylesheet from another server also needs its own connection, which adds to the wait.',
+            fix: 'If the styles are needed for the top of the page, keep it. Otherwise load it without blocking: move the <link> to Page settings > Custom code > Before </body> tag, or use <link rel="stylesheet" href="…" media="print" onload="this.media=\'all\'"> so it applies once loaded. Libraries used only lower on the page (sliders, lightboxes) are the usual case.',
+            element: liveLn });
+        });
+        if (!cssCount) addSuccess({ category: 'Technical / crawlability', title: 'No stylesheet from another server blocks the first paint', description: '', element: null });
+      }
+      if (thirdPartyScriptCount > 0 && !blockingScriptFound) {
+        addSuccess({ category: 'Technical / crawlability', title: 'All third-party scripts (' + thirdPartyScriptCount + ') have async/defer' + (platformScriptFlagged ? ' (not counting Webflow\'s own scripts)' : ''), description: '', element: null });
+      }
+      renderPanel();
     });
-    if (syncOk.length) {
-      addSuccess({ category: 'Technical / crawlability', title: 'Loaded synchronously, as the provider requires: ' + syncOk.join(', '), description: '', element: null });
-    }
-    if (thirdPartyScriptCount > 0 && !blockingScriptFound) {
-      addSuccess({ category: 'Technical / crawlability', title: 'All third-party scripts (' + thirdPartyScriptCount + ') have async/defer' + (platformScriptFlagged ? ' (not counting Webflow\'s own scripts)' : ''), description: '', element: null });
-    }
   }
 
   // ---------------------------------------------------------------------
@@ -3874,8 +3986,9 @@
     { id: 'tech.dupId', w: 1, re: /^(Duplicate ID|No duplicate ID)/ },
     { id: 'tech.dom', w: 1, re: /^(Large\/deeply nested DOM|DOM size\/depth)/ },
     { id: 'tech.mixed', w: 4, re: /^(Mixed content|No mixed content)/ },
-    { id: 'tech.thirdParty', w: 4, re: /^(Third-party script|All third-party scripts)/ },
-    { id: 'tech.syncVendor', w: 2, re: /^(Script that must load synchronously|Loaded synchronously, as the provider requires)/ },   // 01.12.2026
+    { id: 'tech.thirdParty', w: 4, re: /^(Third-party script|All third-party scripts|Script without async\/defer|Script added with document\.write)/ },
+    { id: 'tech.renderCss', w: 1, re: /^(Stylesheet from another server blocks the first paint|No stylesheet from another server blocks)/ },   // 01.12.2026 (e)
+    { id: 'tech.syncVendor', w: 2, re: /^(Script that must load synchronously|Loaded synchronously, as the provider requires)/ },   // 01.12.2026 (async/defer or added by JavaScript)
     { id: 'tech.abSync', w: 0, re: /^A\/B testing script loads synchronously/ },                                                // 01.12.2026, note only
     { id: 'cwv.ttfb', w: 4, re: /^(Slow TTFB|TTFB is good)/ },
     { id: 'cwv.lcp', w: 4, re: /^(Slow LCP|LCP is good)/ },
@@ -3907,7 +4020,7 @@
     'links.generic': 'Generic anchor text', 'links.internal': 'Internal links working', 'content.thin': 'Enough visible text',
     'content.hidden': 'Hidden content', 'content.repeated': 'Repeated words', 'content.placeholder': 'Placeholder / Lorem ipsum text',
     'fonts.count': 'Number of fonts', 'fonts.google': 'Google Fonts loading', 'fonts.format': 'Font file format',
-    'tech.syncVendor': 'Scripts that must load synchronously', 'tech.abSync': 'A/B testing script loading', 'tech.dupId': 'Duplicate IDs', 'tech.dom': 'DOM size / depth', 'tech.mixed': 'Mixed content (HTTP on HTTPS)', 'tech.thirdParty': 'Third-party scripts',
+    'tech.syncVendor': 'Scripts that must load synchronously', 'tech.renderCss': 'Stylesheets from other servers', 'tech.abSync': 'A/B testing script loading', 'tech.dupId': 'Duplicate IDs', 'tech.dom': 'DOM size / depth', 'tech.mixed': 'Mixed content (HTTP on HTTPS)', 'tech.thirdParty': 'Third-party scripts',
     'cwv.ttfb': 'TTFB (server response)', 'cwv.lcp': 'LCP (largest contentful paint)', 'cwv.cls': 'CLS (layout shift)', 'cwv.lcpLazy': 'LCP image not lazy-loaded',
     'aeo.jsonld': 'JSON-LD schema validity', 'aeo.faq': 'FAQPage schema', 'aeo.article': 'Article schema', 'aeo.articleDates': 'Article dates',
     'aeo.articleAuthor': 'Article author', 'aeo.authorLink': 'Author link', 'aeo.nap': 'NAP data (phone/address)', 'aeo.breadcrumb': 'Breadcrumbs',
@@ -3917,6 +4030,16 @@
   };
   var CHECK_BY_ID = {};
   CHECK_REGISTRY.forEach(function (c) { CHECK_BY_ID[c.id] = c; });
+  // 01.12.2026: does this finding change the "Page optimized" %? No for: preliminary context, noScore findings, findings of a
+  // check with weight 0 (notes only), and anything no check claims. Shown as a "No score impact" badge (panel) and
+  // "[no score impact]" (copied report), so nobody spends time fixing a note that doesn't matter for the score.
+  function affectsScore(f) {
+    if (!f || f.category === 'Preliminary check' || f.noScore) return false;
+    var id = f.check || matchCheckId(f.title || '');
+    if (!id) return false;
+    for (var i = 0; i < CHECK_REGISTRY.length; i++) { if (CHECK_REGISTRY[i].id === id) return CHECK_REGISTRY[i].w > 0; }
+    return false;
+  }
   function matchCheckId(title) {
     for (var i = 0; i < CHECK_REGISTRY.length; i++) {
       if (CHECK_REGISTRY[i].re.test(title)) return CHECK_REGISTRY[i].id;
@@ -4103,7 +4226,7 @@
       }
       var sorted = list.slice().sort(function (a, b) { return order[a.severity] - order[b.severity]; });
       sorted.forEach(function (f, idx) {
-        lines.push((idx + 1) + '. [' + tr(f.severity).toUpperCase() + '] ' + tr(f.category) + ' — ' + tr(f.title) + deviceTagsText(f));
+        lines.push((idx + 1) + '. [' + tr(f.severity).toUpperCase() + '] ' + tr(f.category) + ' — ' + tr(f.title) + deviceTagsText(f) + (affectsScore(f) ? '' : ' [' + tr('no score impact') + ']'));
         if (f.description) lines.push(indentLines(tr(f.description), '   '));
         if (whereInfo(f)) lines.push(indentLines(whereText(f), '   '));
         if (f.crossRelevant) lines.push('   (' + tr(getCrossText(f, contextGroup)) + ')');
@@ -4434,6 +4557,8 @@
       '.badge.error{background:rgba(239,68,68,.12);color:#fca5a5;border-color:rgba(239,68,68,.3);}',
       '.badge.warning{background:rgba(245,158,11,.12);color:#fcd34d;border-color:rgba(245,158,11,.3);}',
       '.badge.info{background:rgba(59,130,246,.12);color:#93c5fd;border-color:rgba(59,130,246,.3);}',
+      '.badge.noscore{position:relative;background:rgba(148,163,184,.10);color:#cbd5e1;border-color:rgba(148,163,184,.35);border-style:dashed;cursor:help;margin-right:6px;}',
+      '.badge.noscore:hover::after{content:attr(data-tip);position:absolute;left:0;top:calc(100% + 6px);z-index:40;width:max-content;max-width:230px;white-space:normal;background:#1f2333;color:#e5e7eb;font-size:11.5px;line-height:1.5;font-weight:400;padding:8px 10px;border-radius:10px;box-shadow:0 10px 30px -6px rgba(0,0,0,.6),0 0 0 1px rgba(255,255,255,.1);pointer-events:none;}',
       '.badge.success{background:rgba(34,197,94,.12);color:#86efac;border-color:rgba(34,197,94,.3);}',
       // Group filter/tags WITHIN the Success tab (SEO/AEO classification of successful checks) —
       // deliberately different colors from .badge.info (blue) and the AEO tab, so they're
@@ -5340,7 +5465,7 @@
         item.className = 'item';
         item.innerHTML =
           '<div class="cat">' + htmlEsc(tr(f.category)) + '</div>' +
-          '<div class="title"><span class="badge ' + f.severity + ' tag">' + tr(f.severity) + '</span>' + deviceTagsHtml(f) + uiTagHtml(f) + (f.crossRelevant ? '<span class="badge group-shared tag" title="' + tr('Shown in both the SEO and AEO tabs (counted once in the totals)') + '">SEO+AEO</span>' : '') + htmlEsc(tr(f.title)) + '</div>' +
+          '<div class="title"><span class="badge ' + f.severity + ' tag">' + tr(f.severity) + '</span>' + deviceTagsHtml(f) + uiTagHtml(f) + (f.crossRelevant ? '<span class="badge group-shared tag" title="' + tr('Shown in both the SEO and AEO tabs (counted once in the totals)') + '">SEO+AEO</span>' : '') + (affectsScore(f) ? '' : '<span class="badge noscore tag" data-tip="' + attrEsc(tr('This is a note only: it does not change the Page optimized score. Fix it only if it matters for your project.')) + '">' + tr('No score impact') + '</span>') + htmlEsc(tr(f.title)) + '</div>' +
           '<div class="desc">' + tr(f.description || '').replace(/</g, '&lt;') + '</div>' +
           (whereInfo(f) ? '<div class="desc where">' + whereText(f).replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</div>' : '') +
           (f.suggestedCode ? '<button class="copybtn copy-code-btn" title="' + tr('Copy the suggested code to clipboard') + '" style="margin:6px 0 0;">' + tr('📋 Copy suggested code') + '</button>' : '') +
@@ -6414,6 +6539,29 @@
     "A <script> in the <head> without defer or async blocks the first paint of the page until it has been downloaded and run. This one sits at the end of <body>, where it blocks very little (it mostly delays DOMContentLoaded), so it is only a minor note.": "<script> u <head>-u bez defer ili async blokira prvi prikaz stranice dok se ne preuzme i izvrši. Ova skripta se nalazi na kraju <body>, gde skoro ništa ne blokira (uglavnom odlaže DOMContentLoaded), pa je samo manja napomena.",
     "All third-party scripts ({0}) have async/defer (not counting Webflow's own scripts)": "Svi skriptovi trećih strana ({0}) imaju async/defer (bez Webflow-ovih sopstvenih skripti)",
     "All third-party scripts ({0}) have async/defer": "Svi skriptovi trećih strana ({0}) imaju async/defer",
+    "No score impact": "Ne utiče na skor",
+    "Script without async/defer ({0})": "Skripta bez async/defer ({0})",
+    "Script that must load synchronously is added by JavaScript ({0})": "Skripta koja mora da se učita sinhrono dodaje se JavaScript-om ({0})",
+    "The provider requires this script to be in the page's HTML, loading synchronously at the top of the <head>, before the scripts it controls. Here it is added later by JavaScript (usually a tag manager such as Google Tag Manager), so it runs after other scripts may already have started: a consent manager may not block tracking before consent, and an A/B test may show the original page first.": "Proizvođač zahteva da ova skripta bude u HTML-u stranice i da se učitava sinhrono na vrhu <head>-a, pre skripti koje kontroliše. Ovde je kasnije dodaje JavaScript (obično tag manager kao Google Tag Manager), pa se izvršava kada su druge skripte možda već krenule: consent manager možda neće blokirati praćenje pre pristanka, a A/B test može prvo da prikaže originalnu stranicu.",
+    "Remove it from the tag manager and paste the provider's snippet at the very top of Site settings > Custom code > Head code, without async/defer, as the provider's installation guide says. Publish.": "Ukloni je iz tag managera i nalepi kod proizvođača na sam vrh Site settings > Custom code > Head code, bez async/defer, kako kaže uputstvo proizvođača. Objavi (Publish).",
+    "The tag manager has to be changed by whoever manages it (e.g. the Google Tag Manager container), and the snippet added to Webflow Custom Code.": "Tag manager menja onaj ko njime upravlja (npr. Google Tag Manager kontejner), a kod se dodaje u Webflow Custom Code.",
+    "Mutiny's installation guide says its client code shouldn't be installed through a tag manager; here it is added later by JavaScript, so personalized content can appear late or flicker.": "Mutiny-jevo uputstvo kaže da se njihov kod ne instalira preko tag managera; ovde ga kasnije dodaje JavaScript, pa personalizovani sadržaj može da se pojavi kasno ili da trepne.",
+    "Remove it from the tag manager and add Mutiny's client code directly in Site settings > Custom code > Head code, as Mutiny's guide says. Publish.": "Ukloni ga iz tag managera i dodaj Mutiny kod direktno u Site settings > Custom code > Head code, kako kaže Mutiny uputstvo. Objavi (Publish).",
+    "This script is written in the page's HTML: it comes from Custom Code (Page settings or Site settings > Custom code), a Webflow App / integration, or a reverse proxy / CDN that edits the HTML. If it isn't in the project's Custom Code, whoever manages that app or proxy has to change it.": "Ova skripta je upisana u HTML stranice: dolazi iz Custom Code-a (Page settings ili Site settings > Custom code), Webflow aplikacije / integracije ili reverse proxy-ja / CDN-a koji menja HTML. Ako nije u Custom Code-u projekta, mora da je promeni onaj ko upravlja tom aplikacijom ili proxy-jem.",
+    "Scripts added by JavaScript after the page loaded ({0})": "Skripte koje JavaScript dodaje posle učitavanja stranice ({0})",
+    "These scripts are not in the page's HTML: a tag manager (e.g. Google Tag Manager), a consent tool or another script adds them later. They don't block the first paint and async/defer would change nothing, so they are not checked for that. How much they slow the page down is part of the LCP / CLS / INP measurements.": "Ove skripte nisu u HTML-u stranice: kasnije ih dodaje tag manager (npr. Google Tag Manager), consent alat ili neka druga skripta. Ne blokiraju prvi prikaz i async/defer ne bi ništa promenio, pa se to za njih ne proverava. Koliko usporavaju stranicu vidi se u merenjima LCP / CLS / INP.",
+    "Nothing to change for async/defer. To remove or change one of them, do it where it is added (usually the tag manager).": "Za async/defer nema šta da se menja. Da ukloniš ili promeniš neku od njih, uradi to tamo gde se dodaje (obično u tag manageru).",
+    "Script added with document.write (blocks the page)": "Skripta dodata preko document.write (blokira stranicu)",
+    "This inline script writes a <script> into the page with document.write while the page is loading. A script written that way blocks the page exactly like a <script> without async/defer in the <head>, so the first paint waits for it. Browsers may even skip such scripts on slow connections.": "Ova inline skripta upisuje <script> u stranicu preko document.write dok se stranica učitava. Tako upisana skripta blokira stranicu isto kao <script> bez async/defer u <head>-u, pa prvi prikaz čeka na nju. Pregledači takve skripte mogu i da preskoče na sporim vezama.",
+    "This inline script writes a <script> into the page with document.write while the page is loading. A script written that way blocks the page exactly like a <script> without async/defer; this one is in the <body>, so it mostly delays the rest of the page. Browsers may even skip such scripts on slow connections.": "Ova inline skripta upisuje <script> u stranicu preko document.write dok se stranica učitava. Tako upisana skripta blokira stranicu isto kao <script> bez async/defer; ova je u <body>-ju, pa uglavnom odlaže ostatak stranice. Pregledači takve skripte mogu i da preskoče na sporim vezama.",
+    "Replace the snippet with the provider's current embed code (normally a <script async src=\"…\">), in Site settings > Custom code or the page's Custom code. Publish.": "Zameni kod aktuelnim kodom proizvođača (obično <script async src=\"…\">), u Site settings > Custom code ili u Custom code stranice. Objavi (Publish).",
+    "Stylesheet from another server blocks the first paint ({0})": "CSS sa drugog servera blokira prvi prikaz ({0})",
+    "A stylesheet in the <head> makes the browser wait until it is downloaded before showing the page. A stylesheet from another server also needs its own connection, which adds to the wait.": "CSS u <head>-u tera pregledač da sačeka da se preuzme pre nego što prikaže stranicu. CSS sa drugog servera traži i posebnu konekciju, što dodatno produžava čekanje.",
+    "If the styles are needed for the top of the page, keep it. Otherwise load it without blocking: move the <link> to Page settings > Custom code > Before </body> tag, or use <link rel=\"stylesheet\" href=\"…\" media=\"print\" onload=\"this.media='all'\"> so it applies once loaded. Libraries used only lower on the page (sliders, lightboxes) are the usual case.": "Ako su stilovi potrebni za vrh stranice, ostavi ga. U suprotnom ga učitaj bez blokiranja: premesti <link> u Page settings > Custom code > Before </body> tag, ili koristi <link rel=\"stylesheet\" href=\"…\" media=\"print\" onload=\"this.media='all'\"> da se primeni kad se učita. Obično su to biblioteke koje se koriste samo niže na stranici (slajderi, lightbox-ovi).",
+    "No stylesheet from another server blocks the first paint": "Nijedan CSS sa drugog servera ne blokira prvi prikaz",
+    "Stylesheets from other servers": "CSS sa drugih servera",
+    "no score impact": "ne utiče na skor",
+    "This is a note only: it does not change the Page optimized score. Fix it only if it matters for your project.": "Ovo je samo napomena: ne menja Page optimized skor. Ispravi je samo ako je bitna za tvoj projekat.",
     "Script that must load synchronously has async/defer ({0})": "Skripta koja mora da se učita sinhrono ima async/defer ({0})",
     "The provider requires this script to load synchronously, before the scripts it controls. With async or defer it can run too late: a consent manager may not block tracking before consent, and an A/B test may show the original page first.": "Proizvođač zahteva da se ova skripta učita sinhrono, pre skripti koje kontroliše. Sa async ili defer može da se izvrši prekasno: consent manager možda neće blokirati praćenje pre pristanka, a A/B test može prvo da prikaže originalnu stranicu.",
     "Remove async/defer from this script and keep it at the top of the <head> (Site settings > Custom code > Head code), as the provider's installation guide says.": "Ukloni async/defer sa ove skripte i drži je na vrhu <head>-a (Site settings > Custom code > Head code), kako kaže uputstvo proizvođača.",
