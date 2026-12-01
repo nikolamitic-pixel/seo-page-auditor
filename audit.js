@@ -3062,7 +3062,39 @@
         (/(^|\.)website-files\.com$/.test(host) && /\/(js|gsap)\//.test(src)) ||
         /(^|\.)webflow\.(com|io)$/.test(host);
     }
-    var CONSENT_HOST_RE = /(osano|consentpro|cookiebot|onetrust|cookielaw|usercentrics|cookieyes|iubenda|termly|trustarc|didomi|quantcast)/i;
+    // 01.12.2026 — scripts whose provider documents how they must be loaded (sources in SPEC.md, 01.12.2026):
+    //  SYNC_VENDORS: the provider requires (strict) or recommends a synchronous script. Loaded synchronously -> not a problem
+    //  (listed as a success). strict + async/defer -> warning (consent blocking / test variants break).
+    //  CHOICE_VENDORS: A/B testing tools that document both ways -> synchronous = a note that doesn't affect the score.
+    //  CONSENT_HOST_RE: consent tools whose docs only say "first in <head>" (no rule about async) -> the old cautious note.
+    //  Everything else (incl. Didomi and the Usercentrics loader, whose docs use async) is an ordinary third-party script.
+    var SYNC_VENDORS = [
+      { name: 'Osano', strict: true, t: function (h) { return /(^|\.)osano\.com$/.test(h); } },
+      { name: 'Cookiebot', strict: true, t: function (h) { return /(^|\.)cookiebot\.(com|eu)$/.test(h); } },
+      { name: 'OneTrust AutoBlock', strict: true, t: function (h, u) { return /OtAutoBlock\.js/i.test(u); } },
+      { name: 'Finsweet Consent Pro', strict: true, t: function (h, u) { return /consentpro/i.test(u); } },
+      { name: 'Usercentrics Smart Data Protector', strict: true, t: function (h) { return h === 'privacy-proxy.usercentrics.eu'; } },
+      { name: 'Usercentrics Autoblocker', strict: true, t: function (h, u) { return /usercentrics\.eu$/.test(h) && /autoblocker\.js/i.test(u); } },
+      { name: 'iubenda (auto-blocking / stub)', strict: true, t: function (h, u) { return /iubenda\.com$/.test(h) && /(autoblocking|stub-v2|safe-tcf)/i.test(u); } },
+      { name: 'Dynamic Yield', strict: true, t: function (h) { return /(^|\.)dynamicyield\.com$/.test(h); } },
+      { name: 'Webtrends Optimize', strict: true, t: function (h) { return /webtrends-optimize/i.test(h); } },
+      { name: 'consentmanager.net', strict: false, t: function (h) { return /(^|\.)consentmanager\.net$/.test(h); } },
+      { name: 'Transcend (airgap.js)', strict: false, t: function (h, u) { return /transcend-cdn\.com$/.test(h) && /airgap\.js/i.test(u); } },
+      { name: 'Optimizely', strict: false, t: function (h) { return /(^|\.)optimizely\.com$/.test(h); } },
+      { name: 'AB Tasty', strict: false, t: function (h) { return /abtasty\./i.test(h); } },
+      { name: 'Omniconvert', strict: false, t: function (h) { return /omniconvert/i.test(h); } }
+    ];
+    var CHOICE_VENDORS = [
+      { name: 'Convert', t: function (h) { return /(^|\.)convertexperiments\.com$/.test(h); } },
+      { name: 'Kameleoon', t: function (h) { return /(^|\.)kameleoon\.(io|eu)$/.test(h); } },
+      { name: 'VWO', t: function (h) { return /(^|\.)(visualwebsiteoptimizer\.com|vwo\.com)$/.test(h); } },
+      { name: 'Monetate', t: function (h) { return /monetate\./i.test(h); } },
+      { name: 'Amplitude Web Experiment', t: function (h, u) { return /(^|\.)amplitude\.com$/.test(h) && /experiment/i.test(u); } },
+      { name: 'Zoho PageSense', t: function (h) { return /pagesense\./i.test(h); } }
+    ];
+    function vendorOf(list, host, src) { for (var i = 0; i < list.length; i++) { if (list[i].t(host, src)) return list[i]; } return null; }
+    var CONSENT_HOST_RE = /(onetrust|cookielaw|cookieyes|termly|trustarc|quantcast|inmobi|cookie-script|cookiehub|cookiefirst|cookiechimp|ketchcdn|ketchjs|cookieinformation)/i;
+    var syncOk = [], syncOkCount = 0;
     var scripts = Array.prototype.slice.call(document.querySelectorAll('head script[src], body script[src]'));
     var thirdPartyScriptCount = 0;
     var blockingScriptFound = false;
@@ -3072,8 +3104,32 @@
       var host = hostnameOf(src);
       if (!host || host === LOC.hostname) return;
       var isPlatform = isWebflowPlatformScript(host, src);
+      var notBlocking = s.async || s.defer || (s.getAttribute('type') || '').toLowerCase() === 'module';   // module scripts are deferred by default
+      var sv = vendorOf(SYNC_VENDORS, host, src);
+      if (sv) {
+        if (!notBlocking) { syncOkCount++; if (syncOk.indexOf(sv.name) === -1) syncOk.push(sv.name); return; }
+        if (sv.strict) {
+          addFinding({ category: 'Technical / crawlability', severity: 'warning',
+            title: 'Script that must load synchronously has async/defer (' + sv.name + ')',
+            description: src.slice(0, 200),
+            why: 'The provider requires this script to load synchronously, before the scripts it controls. With async or defer it can run too late: a consent manager may not block tracking before consent, and an A/B test may show the original page first.',
+            fix: 'Remove async/defer from this script and keep it at the top of the <head> (Site settings > Custom code > Head code), as the provider\'s installation guide says.',
+            element: s });
+        }
+        return;
+      }
       if (!isPlatform) thirdPartyScriptCount++;
-      if (s.async || s.defer || (s.getAttribute('type') || '').toLowerCase() === 'module') return;   // module scripts are deferred by default
+      if (notBlocking) return;
+      var cv = vendorOf(CHOICE_VENDORS, host, src);
+      if (cv) {
+        addFinding({ category: 'Technical / crawlability', severity: 'info', noScore: true,
+          title: 'A/B testing script loads synchronously (' + cv.name + ')',
+          description: src.slice(0, 200),
+          why: 'This A/B testing tool can be installed either way: synchronously (no flicker, but it delays the first paint) or asynchronously with the provider\'s anti-flicker snippet (faster first paint, but the original page can show briefly). Synchronous is a valid choice when flicker is not acceptable, so this does not affect the score.',
+          fix: 'Keep it if flicker is not acceptable; otherwise switch to the provider\'s asynchronous snippet with anti-flicker.',
+          element: s });
+        return;
+      }
 
       var inHead = !!s.closest('head');
       var isConsent = CONSENT_HOST_RE.test(host);
@@ -3116,6 +3172,9 @@
       }
       addFinding(finding);
     });
+    if (syncOk.length) {
+      addSuccess({ category: 'Technical / crawlability', title: 'Loaded synchronously, as the provider requires: ' + syncOk.join(', '), description: '', element: null });
+    }
     if (thirdPartyScriptCount > 0 && !blockingScriptFound) {
       addSuccess({ category: 'Technical / crawlability', title: 'All third-party scripts (' + thirdPartyScriptCount + ') have async/defer' + (platformScriptFlagged ? ' (not counting Webflow\'s own scripts)' : ''), description: '', element: null });
     }
@@ -3816,6 +3875,8 @@
     { id: 'tech.dom', w: 1, re: /^(Large\/deeply nested DOM|DOM size\/depth)/ },
     { id: 'tech.mixed', w: 4, re: /^(Mixed content|No mixed content)/ },
     { id: 'tech.thirdParty', w: 4, re: /^(Third-party script|All third-party scripts)/ },
+    { id: 'tech.syncVendor', w: 2, re: /^(Script that must load synchronously|Loaded synchronously, as the provider requires)/ },   // 01.12.2026
+    { id: 'tech.abSync', w: 0, re: /^A\/B testing script loads synchronously/ },                                                // 01.12.2026, note only
     { id: 'cwv.ttfb', w: 4, re: /^(Slow TTFB|TTFB is good)/ },
     { id: 'cwv.lcp', w: 4, re: /^(Slow LCP|LCP is good)/ },
     { id: 'cwv.cls', w: 4, re: /^(High CLS|CLS is good)/ },
@@ -3846,7 +3907,7 @@
     'links.generic': 'Generic anchor text', 'links.internal': 'Internal links working', 'content.thin': 'Enough visible text',
     'content.hidden': 'Hidden content', 'content.repeated': 'Repeated words', 'content.placeholder': 'Placeholder / Lorem ipsum text',
     'fonts.count': 'Number of fonts', 'fonts.google': 'Google Fonts loading', 'fonts.format': 'Font file format',
-    'tech.dupId': 'Duplicate IDs', 'tech.dom': 'DOM size / depth', 'tech.mixed': 'Mixed content (HTTP on HTTPS)', 'tech.thirdParty': 'Third-party scripts',
+    'tech.syncVendor': 'Scripts that must load synchronously', 'tech.abSync': 'A/B testing script loading', 'tech.dupId': 'Duplicate IDs', 'tech.dom': 'DOM size / depth', 'tech.mixed': 'Mixed content (HTTP on HTTPS)', 'tech.thirdParty': 'Third-party scripts',
     'cwv.ttfb': 'TTFB (server response)', 'cwv.lcp': 'LCP (largest contentful paint)', 'cwv.cls': 'CLS (layout shift)', 'cwv.lcpLazy': 'LCP image not lazy-loaded',
     'aeo.jsonld': 'JSON-LD schema validity', 'aeo.faq': 'FAQPage schema', 'aeo.article': 'Article schema', 'aeo.articleDates': 'Article dates',
     'aeo.articleAuthor': 'Article author', 'aeo.authorLink': 'Author link', 'aeo.nap': 'NAP data (phone/address)', 'aeo.breadcrumb': 'Breadcrumbs',
@@ -6353,6 +6414,15 @@
     "A <script> in the <head> without defer or async blocks the first paint of the page until it has been downloaded and run. This one sits at the end of <body>, where it blocks very little (it mostly delays DOMContentLoaded), so it is only a minor note.": "<script> u <head>-u bez defer ili async blokira prvi prikaz stranice dok se ne preuzme i izvrši. Ova skripta se nalazi na kraju <body>, gde skoro ništa ne blokira (uglavnom odlaže DOMContentLoaded), pa je samo manja napomena.",
     "All third-party scripts ({0}) have async/defer (not counting Webflow's own scripts)": "Svi skriptovi trećih strana ({0}) imaju async/defer (bez Webflow-ovih sopstvenih skripti)",
     "All third-party scripts ({0}) have async/defer": "Svi skriptovi trećih strana ({0}) imaju async/defer",
+    "Script that must load synchronously has async/defer ({0})": "Skripta koja mora da se učita sinhrono ima async/defer ({0})",
+    "The provider requires this script to load synchronously, before the scripts it controls. With async or defer it can run too late: a consent manager may not block tracking before consent, and an A/B test may show the original page first.": "Proizvođač zahteva da se ova skripta učita sinhrono, pre skripti koje kontroliše. Sa async ili defer može da se izvrši prekasno: consent manager možda neće blokirati praćenje pre pristanka, a A/B test može prvo da prikaže originalnu stranicu.",
+    "Remove async/defer from this script and keep it at the top of the <head> (Site settings > Custom code > Head code), as the provider's installation guide says.": "Ukloni async/defer sa ove skripte i drži je na vrhu <head>-a (Site settings > Custom code > Head code), kako kaže uputstvo proizvođača.",
+    "A/B testing script loads synchronously ({0})": "Skripta za A/B testiranje se učitava sinhrono ({0})",
+    "This A/B testing tool can be installed either way: synchronously (no flicker, but it delays the first paint) or asynchronously with the provider's anti-flicker snippet (faster first paint, but the original page can show briefly). Synchronous is a valid choice when flicker is not acceptable, so this does not affect the score.": "Ovaj alat za A/B testiranje može da se instalira na oba načina: sinhrono (bez treptanja, ali odlaže prvi prikaz) ili asinhrono uz proizvođačev anti-flicker kod (brži prvi prikaz, ali se originalna stranica može kratko videti). Sinhrono je ispravan izbor kada treptanje nije prihvatljivo, pa ovo ne utiče na skor.",
+    "Keep it if flicker is not acceptable; otherwise switch to the provider's asynchronous snippet with anti-flicker.": "Zadrži ovako ako treptanje nije prihvatljivo; u suprotnom pređi na proizvođačev asinhroni kod sa anti-flicker zaštitom.",
+    "Loaded synchronously, as the provider requires: {0}": "Učitava se sinhrono, kako proizvođač zahteva: {0}",
+    "Scripts that must load synchronously": "Skripte koje moraju da se učitaju sinhrono",
+    "A/B testing script loading": "Učitavanje skripte za A/B testiranje",
     "Performance (CWV)": "Performanse (CWV)",
     "Slow TTFB (Time To First Byte): {0}ms": "Spor TTFB (Time To First Byte): {0}ms",
     "A TTFB over 1800ms is poor. The server responds slowly to the initial request. TTFB is not a Core Web Vital, but everything else on the page has to wait for that first byte.": "TTFB preko 1800ms je loš. Server sporo odgovara na početni zahtev. TTFB nije Core Web Vital, ali sve ostalo na stranici mora da čeka taj prvi bajt.",
