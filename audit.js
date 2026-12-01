@@ -4649,6 +4649,10 @@
   var EYE_OFF_ICON = '<svg' + SVG_ATTR + '><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
   var DEVICE_LABEL = { mobile: 'Mobile (narrower than 768px)', tablet: 'Tablet (768-991px)', desktop: 'Desktop (992px and wider)' };
   var UI_KIND_LABEL = { tab: 'tab', accordion: 'accordion / collapsible block', dropdown: 'dropdown', menu: 'collapsed menu', slider: 'slider', popup: 'popup / modal' };
+  // 01.12.2026: text shown in the panel is escaped. Many texts name HTML tags ("A <script> in the <head>…", "<title>",
+  // "<html>"); put into innerHTML raw, the browser created real elements — a <script> swallowed the rest of the "Why" text
+  // (it showed only "A"), "<title>" / "<html>" disappeared from titles.
+  function htmlEsc(x) { return String(x == null ? '' : x).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
   function attrEsc(x) { return String(x).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;'); }
   // Devices where this finding appears, when that is NOT every device that was checked (else '').
   function findingDevices(f) {
@@ -5258,10 +5262,10 @@
         var item = document.createElement('div');
         item.className = 'item success-item';
         item.innerHTML =
-          '<div class="cat">' + tr(s.category) + '</div>' +
-          '<div class="title"><span class="badge success tag">✓</span><span class="badge group-' + grp + ' tag">' + grpLabel + '</span>' + tr(s.title) + '</div>' +
+          '<div class="cat">' + htmlEsc(tr(s.category)) + '</div>' +
+          '<div class="title"><span class="badge success tag">✓</span><span class="badge group-' + grp + ' tag">' + grpLabel + '</span>' + htmlEsc(tr(s.title)) + '</div>' +
           (s.description ? '<div class="desc">' + tr(s.description || '').replace(/</g, '&lt;') + '</div>' : '') +
-          (s.crossRelevant ? '<div class="cross">↔ ' + tr(getCrossText(s, activeSuccessGroup)) + '</div>' : '');
+          (s.crossRelevant ? '<div class="cross">↔ ' + htmlEsc(tr(getCrossText(s, activeSuccessGroup))) + '</div>' : '');
         if (s.element) {
           item.style.cursor = 'pointer';
           item.onclick = function () { highlightElement(s.element); };
@@ -5274,16 +5278,16 @@
         var item = document.createElement('div');
         item.className = 'item';
         item.innerHTML =
-          '<div class="cat">' + tr(f.category) + '</div>' +
-          '<div class="title"><span class="badge ' + f.severity + ' tag">' + tr(f.severity) + '</span>' + deviceTagsHtml(f) + uiTagHtml(f) + (f.crossRelevant ? '<span class="badge group-shared tag" title="' + tr('Shown in both the SEO and AEO tabs (counted once in the totals)') + '">SEO+AEO</span>' : '') + tr(f.title) + '</div>' +
+          '<div class="cat">' + htmlEsc(tr(f.category)) + '</div>' +
+          '<div class="title"><span class="badge ' + f.severity + ' tag">' + tr(f.severity) + '</span>' + deviceTagsHtml(f) + uiTagHtml(f) + (f.crossRelevant ? '<span class="badge group-shared tag" title="' + tr('Shown in both the SEO and AEO tabs (counted once in the totals)') + '">SEO+AEO</span>' : '') + htmlEsc(tr(f.title)) + '</div>' +
           '<div class="desc">' + tr(f.description || '').replace(/</g, '&lt;') + '</div>' +
           (whereInfo(f) ? '<div class="desc where">' + whereText(f).replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</div>' : '') +
           (f.suggestedCode ? '<button class="copybtn copy-code-btn" title="' + tr('Copy the suggested code to clipboard') + '" style="margin:6px 0 0;">' + tr('📋 Copy suggested code') + '</button>' : '') +
-          (f.globalNote ? '<div class="global">🌐 ' + tr(f.globalNote) + '</div>' : '') +
-          (f.ownerNote ? '<div class="owner">🔑 <b>' + tr('Who can fix:') + '</b> ' + tr(f.ownerNote) + '</div>' : '') +
-          (f.crossRelevant ? '<div class="cross">↔ ' + tr(getCrossText(f, activeTab)) + '</div>' : '') +
-          (f.why ? '<div class="desc" style="color:#93c5fd;margin-top:4px;"><b>' + tr('Why:') + '</b> ' + tr(f.why) + '</div>' : '') +
-          (f.fix ? '<div class="desc fixrow" style="color:#86efac;margin-top:4px;"><b>' + tr('Fix:') + '</b> ' + tr(f.fix) + ' <button class="copybtn copy-fix-btn" title="' + tr('Copy this fix suggestion to clipboard') + '">' + tr('Copy') + '</button></div>' : '');
+          (f.globalNote ? '<div class="global">🌐 ' + htmlEsc(tr(f.globalNote)) + '</div>' : '') +
+          (f.ownerNote ? '<div class="owner">🔑 <b>' + tr('Who can fix:') + '</b> ' + htmlEsc(tr(f.ownerNote)) + '</div>' : '') +
+          (f.crossRelevant ? '<div class="cross">↔ ' + htmlEsc(tr(getCrossText(f, activeTab))) + '</div>' : '') +
+          (f.why ? '<div class="desc" style="color:#93c5fd;margin-top:4px;"><b>' + tr('Why:') + '</b> ' + htmlEsc(tr(f.why)) + '</div>' : '') +
+          (f.fix ? '<div class="desc fixrow" style="color:#86efac;margin-top:4px;"><b>' + tr('Fix:') + '</b> ' + htmlEsc(tr(f.fix)) + ' <button class="copybtn copy-fix-btn" title="' + tr('Copy this fix suggestion to clipboard') + '">' + tr('Copy') + '</button></div>' : '');
         item.onclick = function () { highlightElement(f.element); };
         if (f.fix) {
           var fixBtn = item.querySelector('.copy-fix-btn');
