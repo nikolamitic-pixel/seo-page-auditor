@@ -1563,6 +1563,27 @@
   // listed the mobile "Put AI to work" cards and the mobile frame listed the desktop ones. After the device pass only
   // blocks whose text no layout shows are kept.
   var hiddenContentBlocks = [];
+  var imgNeedMap = {};   // file URL (no query) -> [width, height] in device pixels, the largest it is drawn at in this window
+  // 02.12.2026 (user decision: one file for all devices is fine, no srcset advice): an image too big on one screen but
+  // needed at (almost) full size on another screen is not reported — keeping one file is the right choice there. If it is
+  // too big on every checked screen, the finding stays and its numbers are based on the screen that needs the most.
+  function refineOversize(results) {
+    var maps = [imgNeedMap];
+    FRAMES.forEach(function (def) { var r = results[def.key]; if (r && r.ok && r.data && r.data.imgNeed) maps.push(r.data.imgNeed); });
+    for (var i = findings.length - 1; i >= 0; i--) {
+      var f = findings[i], o = f.oversize;
+      if (!o) continue;
+      var best = [o.needW, o.needH];
+      maps.forEach(function (m) { var v = m[o.url]; if (v && v[0] * v[1] > best[0] * best[1]) best = v; });
+      if (best[0] === o.needW && best[1] === o.needH) continue;
+      var area = Math.min(1, (best[0] * best[1]) / (o.natW * o.natH));
+      var wasted = o.bytes * (1 - area);
+      if (wasted <= (o.hasVariants ? 12288 : 4096)) { findings.splice(i, 1); continue; }
+      f.description = String(f.description || '').replace(/estimated wasted: ~[^\n]*/, 'estimated wasted: ~' + fmtBytes(Math.round(wasted)));
+      f.fix = String(f.fix || '').replace('resize it to about ' + o.needW + 'px wide', 'resize it to about ' + best[0] + 'px wide');
+      f.oversize.needW = best[0]; f.oversize.needH = best[1];
+    }
+  }
   function refineHiddenContent(cur, results) {
     var srcs = [{ device: cur, own: true, hidden: hiddenContentBlocks, vtext: parityVisibleText() }];
     FRAMES.forEach(function (def) {
@@ -2094,6 +2115,10 @@
         } else if (fitNow === 'none') {
           neededW = natW; neededH = natH; fitUsed = fitNow;   // drawn at its own size: never oversized
         }
+        // 02.12.2026: the largest size this file is needed at, kept for every measured image (also where it isn't too big),
+        // so the device pass can tell whether the same file is needed full-size on another screen (see refineOversize).
+        var needKey = stripQuery(srcNow), prevNeed = imgNeedMap[needKey];
+        if (!prevNeed || neededW * neededH > prevNeed[0] * prevNeed[1]) imgNeedMap[needKey] = [neededW, neededH];
         if (natW * natH > neededW * neededH) {
           oversizeCandidates.push({ img: img, natW: natW, natH: natH, shownW: shownW, shownH: shownH, dpr: dprNow, allowedW: neededW, allowedH: neededH, fit: fitUsed, areaRatio: (neededW * neededH) / (natW * natH), src: srcNow,
             hasVariants: !!img.getAttribute('srcset') || !!(img.parentElement && img.parentElement.tagName === 'PICTURE') });
@@ -2215,6 +2240,7 @@
     function reportOversize(c, bytes, wasted) {
         var dprTxt = Math.round(c.dpr * 100) / 100;
         addFinding({ category: 'Images', severity: 'info',
+          oversize: { url: stripQuery(c.src), natW: c.natW, natH: c.natH, needW: c.allowedW, needH: c.allowedH, bytes: bytes, hasVariants: !!c.hasVariants },
           title: 'Image is larger than its displayed size (' + c.natW + 'px file shown at ' + c.shownW + 'px)',
           description: c.src.replace(/\?.*$/, '').slice(0, 120) + '\n' + 'File size: ' + fmtBytes(bytes) + ' · estimated wasted: ~' + fmtBytes(Math.round(wasted)),
           why: 'The image\'s pixels are compared with the size the browser actually draws it at, including the screen\'s pixel density. It is reported when the right-sized image would be more than 4 KB smaller (12 KB if the image already has responsive variants). ' +
@@ -5630,7 +5656,7 @@
     } catch (e) {}
     return null;
   }
-  var EXPORT_FIELDS = ['category', 'group', 'severity', 'title', 'description', 'why', 'fix', 'crossRelevant', 'crossNote', 'crossNoteReverse', 'noScore', 'hiddenUi', 'ownerNote', 'globalNote', 'suggestedCode'];
+  var EXPORT_FIELDS = ['category', 'group', 'severity', 'title', 'description', 'why', 'fix', 'crossRelevant', 'crossNote', 'crossNoteReverse', 'noScore', 'hiddenUi', 'ownerNote', 'globalNote', 'suggestedCode', 'oversize'];
 
   // Runs inside a frame: what the parent needs, as plain JSON (no DOM objects).
   function exportHeadless() {
@@ -5656,7 +5682,7 @@
     try { units = collectParityUnits(); } catch (e) {}
     try { vtext = parityVisibleText(); } catch (e) {}
     var hidden = hiddenContentBlocks.map(function (h) { return { txt: h.txt, key: h.key }; });
-    return JSON.stringify({ items: items, totals: checkTotals, width: window.innerWidth, units: units, vtext: vtext, hidden: hidden });
+    return JSON.stringify({ items: items, totals: checkTotals, width: window.innerWidth, units: units, vtext: vtext, hidden: hidden, imgNeed: imgNeedMap });
   }
 
   // Runs one check; an exception is logged (window.__SeoAuditorErrors) instead of stopping the whole audit.
@@ -5781,6 +5807,7 @@
     (function next(i) {
       if (i >= todo.length) {
         try { mergeDeviceResults(cur, results, todo); } catch (e) { try { console.warn('[SeoAuditor] device merge failed', e); } catch (e2) {} }
+        try { refineOversize(results); } catch (e) { (window.__SeoAuditorErrors = window.__SeoAuditorErrors || []).push('refineOversize: ' + (e && e.message)); }
         try { refineHiddenContent(cur, results); } catch (e) { (window.__SeoAuditorErrors = window.__SeoAuditorErrors || []).push('refineHiddenContent: ' + (e && e.message)); }
         try { checkMobileParity(cur, results); } catch (e) { (window.__SeoAuditorErrors = window.__SeoAuditorErrors || []).push('checkMobileParity: ' + (e && e.message)); }
         deviceScan.state = 'done';
