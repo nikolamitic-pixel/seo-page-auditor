@@ -199,7 +199,7 @@
   //                  "hide on desktop" utility classes...) — NOT checked here (the per-device pass covers breakpoints)
   // ---------------------------------------------------------------------
   var UI_KINDS = [
-    ['popup', '[role="dialog"], [aria-modal="true"], .w-lightbox-backdrop, [class*="popup" i], [class*="modal" i], [class*="lightbox" i], [class*="drawer" i]'],
+    ['popup', 'dialog, [role="dialog"], [aria-modal="true"], .w-lightbox-backdrop, [class*="popup" i], [class*="modal" i], [class*="lightbox" i], [class*="drawer" i]'],
     ['tab', '.w-tab-pane, [role="tabpanel"], [class*="tabs" i], [class*="tab_" i], [class*="tab-" i]'],
     ['accordion', '[class*="accordion" i], [class*="collapse" i], [class*="expand" i], [class*="faq" i], [class*="toggle" i]'],
     ['dropdown', '.w-dropdown-list, [class*="dropdown" i]'],
@@ -2826,7 +2826,7 @@
     // TOPMOST hidden element, and report everything as ONE merged finding instead of one per element.
     var HIDDEN_SKIP_TAGS = /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|HEAD|META|LINK|TITLE|SVG|DEFS|SYMBOL)$/i;
     var HIDDEN_UI_SELECTOR = [
-      'nav', 'details', '[role="dialog"]', '[role="menu"]', '[role="tabpanel"]', '[aria-modal="true"]',
+      'nav', 'details', 'dialog', '[role="dialog"]', '[role="menu"]', '[role="tabpanel"]', '[aria-modal="true"]',
       '[class*="popup" i]', '[class*="modal" i]', '[class*="dropdown" i]', '[class*="accordion" i]',
       '[class*="w-tab" i]', '[class*="tabs" i]', '[class*="faq" i]', '[class*="menu" i]', '[class*="lightbox" i]',
       '[class*="w-slide" i]', '[class*="slider" i]', '[class*="navbar" i]', '[class*="w-nav" i]',
@@ -2838,6 +2838,9 @@
     var hiddenBlocks = [];
     var hiddenTexts = [];
     hiddenContentBlocks = [];
+    // 03.12.2026: the data-nosnippet / data-seo-audit opt-outs and the separate "hidden alternate version" note were removed
+    // (they only silenced the finding). The whole check is now a note without score impact: Google indexes and ranks hidden
+    // text normally and allows show/hide UI; the tool can't tell script-driven show/hide from content that is never shown.
     for (var hi = 0; hi < allBodyEls.length; hi++) {
       var hel = allBodyEls[hi];
       if (HIDDEN_SKIP_TAGS.test(hel.tagName)) continue;
@@ -2854,17 +2857,18 @@
       Array.prototype.forEach.call(hclone.querySelectorAll('script,style,noscript,template'), function (n) { n.remove(); });
       var htxt = (hclone.textContent || '').replace(/\s+/g, ' ').trim();
       if (htxt.length > 60) {
-        hiddenBlocks.push(hel); hiddenTexts.push(htxt);
         Array.prototype.forEach.call(hclone.querySelectorAll('*'), function (n) { n.insertAdjacentText('afterend', ' '); });
-        hiddenContentBlocks.push({ el: hel, txt: htxt, key: normText(hclone.textContent || '') });
+        var hkey = normText(hclone.textContent || '');
+        hiddenBlocks.push(hel); hiddenTexts.push(htxt);
+        hiddenContentBlocks.push({ el: hel, txt: htxt, key: hkey });
       }
     }
     if (hiddenBlocks.length) {
-      addFinding({ category: 'Content', severity: 'info',
+      addFinding({ category: 'Content', severity: 'info', noScore: true,
         title: 'Hidden content with a substantial amount of text (' + hiddenBlocks.length + ' block' + (hiddenBlocks.length === 1 ? '' : 's') + ', display:none/visibility:hidden)',
         description: 'First ' + Math.min(3, hiddenBlocks.length) + ':\n' + hiddenTexts.slice(0, 3).map(function (t) { return '"' + t.slice(0, 80) + '..."'; }).join('\n'),
-        why: 'Google\'s spam policies define hidden text as content placed "solely to manipulate search engines and not to be easily viewable by human visitors"; tabs, accordions and sliders are explicitly allowed. A forgotten hidden block is not spam, but it is content visitors can\'t see. Menus, popups, tabs, accordions and sliders are ignored here, since they are hidden by design.',
-        fix: 'Check whether this content should be visible, or remove it if it\'s leftover from development.', element: hiddenBlocks[0] });
+        why: 'This text is hidden when the page loads. Google indexes it and ranks it normally, and its spam policies allow content that is shown and hidden for visitors (tabs, accordions, sliders, tooltips); hidden text counts as spam only when it is placed solely to manipulate search engines. AI crawlers that don\'t run JavaScript still read it in the HTML. The tool skips the menus, popups, tabs, accordions and sliders it recognises, but it can\'t tell content a script shows on a click, hover or switch from content that is never shown. Listed as a note; it does not affect the score.',
+        fix: 'Check each block. If visitors can open it (a click, hover, switch, tab or slider), nothing needs to change. If it is never shown (a leftover, a backup or an old version), remove it, or set its Visibility to hidden (Element settings > Visibility, or a component visibility property): Webflow then leaves it out of the published HTML. A class with display: none only hides it; the text stays in the HTML.', element: hiddenBlocks[0] });
     }
 
     // Repeated consecutive word
@@ -4020,7 +4024,7 @@
     { id: 'links.generic', w: 1, re: /^Generic anchor text/, always: true, total: true },
     { id: 'links.internal', w: 4, re: /^(Internal link|All checked internal links)/, total: true },
     { id: 'content.thin', w: 2, re: /^(Very little visible text|The page has enough visible text)/ },
-    { id: 'content.hidden', w: 1, re: /^Hidden content/, always: true },
+    { id: 'content.hidden', w: 0, re: /^Hidden content/, always: true },   // 03.12.2026: note only (no verified effect on rankings; script show/hide can't be told apart)
     { id: 'content.repeated', w: 2, re: /^(Repeated word|No repeated words)/ },
     { id: 'content.placeholder', w: 4, re: /^(Placeholder\/Lorem|No placeholder)/ },
     { id: 'fonts.count', w: 0, re: /^The page uses/, always: true },   // note only (06.11.2026): no source for a font-count limit
@@ -6542,8 +6546,6 @@
     "Hidden content with a substantial amount of text ({0} block, display:none/visibility:hidden)": "Skriveni sadržaj sa velikom količinom teksta (blokova: {0}, display:none/visibility:hidden)",
     "Hidden content with a substantial amount of text ({0} blocks, display:none/visibility:hidden)": "Skriveni sadržaj sa velikom količinom teksta (blokova: {0}, display:none/visibility:hidden)",
     "First {0}:": "Prvih {0}:",
-    "Google's spam policies define hidden text as content placed \"solely to manipulate search engines and not to be easily viewable by human visitors\"; tabs, accordions and sliders are explicitly allowed. A forgotten hidden block is not spam, but it is content visitors can't see. Menus, popups, tabs, accordions and sliders are ignored here, since they are hidden by design.": "Google-ova pravila protiv spama definišu skriveni tekst kao sadržaj postavljen \"solely to manipulate search engines and not to be easily viewable by human visitors\"; tabovi, accordion-i i slajderi su izričito dozvoljeni. Zaboravljen skriveni blok nije spam, ali je sadržaj koji posetioci ne vide. Meniji, popup-i, tabovi, accordion-i i slajderi se ovde ne računaju, jer su skriveni po dizajnu.",
-    "Check whether this content should be visible, or remove it if it's leftover from development.": "Proveri da li ovaj sadržaj treba da bude vidljiv, ili ga ukloni ako je ostatak razvoja.",
     "Repeated word in a row: \"{0} {1}\"": "Ponovljena reč zaredom: \"{0} {1}\"",
     "Most often a copy-paste mistake.": "Najčešće greška pri copy-paste-u.",
     "Remove the duplicate word.": "Ukloni duplu reč.",
@@ -6585,6 +6587,8 @@
     "All third-party scripts ({0}) have async/defer (not counting Webflow's own scripts)": "Svi skriptovi trećih strana ({0}) imaju async/defer (bez Webflow-ovih sopstvenih skripti)",
     "All third-party scripts ({0}) have async/defer": "Svi skriptovi trećih strana ({0}) imaju async/defer",
     "No score impact": "Ne utiče na skor",
+    "This text is hidden when the page loads. Google indexes it and ranks it normally, and its spam policies allow content that is shown and hidden for visitors (tabs, accordions, sliders, tooltips); hidden text counts as spam only when it is placed solely to manipulate search engines. AI crawlers that don't run JavaScript still read it in the HTML. The tool skips the menus, popups, tabs, accordions and sliders it recognises, but it can't tell content a script shows on a click, hover or switch from content that is never shown. Listed as a note; it does not affect the score.": "Ovaj tekst je sakriven kada se stranica učita. Google ga indeksira i rangira normalno, a njegova pravila o spamu dozvoljavaju sadržaj koji se posetiocima prikazuje i sakriva (tabovi, accordion-i, slajderi, tooltip-ovi); skriveni tekst je spam samo kad je postavljen isključivo radi manipulacije pretraživačima. AI crawleri koji ne izvršavaju JavaScript ga ipak čitaju u HTML-u. Alat preskače menije, popup-e, tabove, accordion-e i slajdere koje prepozna, ali ne može da razlikuje sadržaj koji skripta prikazuje na klik, hover ili prekidač od sadržaja koji se nikad ne prikazuje. Navedeno kao napomena; ne utiče na skor.",
+    "Check each block. If visitors can open it (a click, hover, switch, tab or slider), nothing needs to change. If it is never shown (a leftover, a backup or an old version), remove it, or set its Visibility to hidden (Element settings > Visibility, or a component visibility property): Webflow then leaves it out of the published HTML. A class with display: none only hides it; the text stays in the HTML.": "Proveri svaki blok. Ako posetioci mogu da ga otvore (klik, hover, prekidač, tab ili slajder), ništa ne treba menjati. Ako se nikad ne prikazuje (zaostatak, rezerva ili stara verzija), ukloni ga ili mu podesi Visibility na hidden (Element settings > Visibility ili visibility property komponente): Webflow ga tada izostavlja iz objavljenog HTML-a. Klasa sa display: none ga samo sakriva; tekst ostaje u HTML-u.",
     "Script without async/defer ({0})": "Skripta bez async/defer ({0})",
     "Script that must load synchronously is added by JavaScript ({0})": "Skripta koja mora da se učita sinhrono dodaje se JavaScript-om ({0})",
     "The provider requires this script to be in the page's HTML, loading synchronously at the top of the <head>, before the scripts it controls. Here it is added later by JavaScript (usually a tag manager such as Google Tag Manager), so it runs after other scripts may already have started: a consent manager may not block tracking before consent, and an A/B test may show the original page first.": "Proizvođač zahteva da ova skripta bude u HTML-u stranice i da se učitava sinhrono na vrhu <head>-a, pre skripti koje kontroliše. Ovde je kasnije dodaje JavaScript (obično tag manager kao Google Tag Manager), pa se izvršava kada su druge skripte možda već krenule: consent manager možda neće blokirati praćenje pre pristanka, a A/B test može prvo da prikaže originalnu stranicu.",
