@@ -1553,6 +1553,15 @@
       if (t.length >= 40) add(el, 'txt', t, t);
     });
     Array.prototype.forEach.call(document.images, function (img) { var a = (img.getAttribute('alt') || '').trim(); if (a) add(img, 'img', a, 'alt: ' + a); });
+    // 10.12.2026: an inline SVG with a text alternative (aria-label or <title>) is the same content as an <img> with that alt
+    // (found on honeybook.com/au: the footer monogram is an <img> on desktop and an inline SVG with aria-label on mobile).
+    // An SVG hidden from assistive tech (aria-hidden="true" on it or an ancestor) is decorative and not counted.
+    Array.prototype.forEach.call(document.querySelectorAll('svg'), function (svg) {
+      if (svg.closest('[aria-hidden="true"]')) return;
+      var t = svg.querySelector('title');
+      var a = (svg.getAttribute('aria-label') || (t && t.textContent) || '').trim();
+      if (a) add(svg, 'img', a, 'SVG: ' + a);
+    });
     return out;
   }
   // 12.11.2026: all rendered text of the page (innerText leaves out display:none), normalised like the unit keys.
@@ -1651,11 +1660,11 @@
       }
       var first = missing[0], el = null;
       try { el = elByPath(first.p); } catch (e) {}
-      addFinding({ check: 'mobile.parity', category: 'Mobile', severity: 'warning',
+      addFinding({ check: 'mobile.parity', category: 'Mobile', severity: 'info', noScore: true,
         title: 'Content visible on desktop is missing on mobile (' + missing.length + ')',
         description: missing.slice(0, 10).map(function (u) { return KIND[u.k] + ' — ' + u.d; }).join('\n') + (missing.length > 10 ? '\n… +' + (missing.length - 10) : ''),
-        why: 'Google indexes and ranks the mobile version of the page (mobile-first indexing), so the mobile page should have the same content, headings and image alt text as desktop. Content may sit in accordions or tabs on mobile, but content that is removed can\'t be used by Google. These items are visible on desktop but hidden (display: none) in the mobile frame (375 px), and not inside a tab, accordion, dropdown, slider or menu there.',
-        fix: 'Show this content on the Mobile breakpoint, or move it into a tab/accordion instead of hiding it. In Webflow an element is hidden per breakpoint with Style panel > Layout > display: none — select the breakpoint in the canvas bar and change it; display is a class style, so it applies to every element with the same class and cascades to smaller breakpoints.',
+        why: 'Webflow sends the same HTML to every device, so this content is still in the page\'s code on mobile (hidden with display: none) and Google indexes it. Google\'s rule that the mobile page must have the same content as desktop applies only to sites that send phones different HTML (dynamic serving or a separate mobile URL). These items are visible on desktop but hidden in the mobile frame (375 px), and not inside a tab, accordion, dropdown, slider or menu there, so visitors on a phone don\'t see them. Listed as a note; it does not affect the score.',
+        fix: 'If this content matters to visitors on a phone, show it on the Mobile breakpoint or move it into a tab/accordion (in Webflow: Style panel > Layout > display, with the breakpoint selected in the canvas bar; display is a class style, so it applies to every element with the same class and cascades to smaller breakpoints). If mobile shows the same thing in another way, nothing needs to change; an image shown on mobile as an inline SVG is matched here when the SVG has the same text in aria-label (role="img" aria-label="…"), which screen readers also read.',
         element: el });
     } else {
       addSuccess({ check: 'mobile.parity', category: 'Mobile', title: 'Mobile shows the same content as desktop (' + shown.length + ' items compared)', description: '', element: null });
@@ -4000,7 +4009,7 @@
     { id: 'aeo.schemaRequired', w: 2, re: /^(\w+ schema is missing properties Google requires|Schema has the properties Google requires)/ },
     { id: 'aeo.selfReview', w: 2, re: /^Reviews\/rating marked up on the site's own Organization schema/ },   // 13.11.2026, Google review snippet guidelines (self-serving reviews)
     { id: 'aeo.schemaVisible', w: 2, re: /^(Schema text not found on the page|Schema names\/headlines appear on the page)/ },
-    { id: 'mobile.parity', w: 2, re: /^(Content visible on desktop is missing on mobile|Mobile shows the same content as desktop)/ },
+    { id: 'mobile.parity', w: 0, re: /^(Content visible on desktop is missing on mobile|Mobile shows the same content as desktop)/ },   // 10.12.2026: note only — Google's mobile/desktop content rule covers dynamic serving and separate URLs, not responsive (same HTML) sites
     { id: 'mobile.tapTargets', w: 0, re: /^Tap target is too small/, total: true, always: true },
     { id: 'url.slug', w: 4, re: /^(URL slug|CMS item slug)/ },
     { id: 'h.h1', w: 4, re: /^(H1 is missing|There is more than one H1|Exactly one H1)/ },
@@ -6065,8 +6074,8 @@
     "Heading — {0}": "Naslov — {0}",
     "Text — {0}": "Tekst — {0}",
     "Image — {0}": "Slika — {0}",
-    "Google indexes and ranks the mobile version of the page (mobile-first indexing), so the mobile page should have the same content, headings and image alt text as desktop. Content may sit in accordions or tabs on mobile, but content that is removed can't be used by Google. These items are visible on desktop but hidden (display: none) in the mobile frame (375 px), and not inside a tab, accordion, dropdown, slider or menu there.": "Google indeksira i rangira mobilnu verziju stranice (mobile-first indexing), pa mobilna stranica treba da ima isti sadržaj, naslove i alt tekst slika kao desktop. Sadržaj na mobilnom sme da bude u accordion-ima ili tabovima, ali uklonjen sadržaj Google ne može da koristi. Ove stavke su vidljive na desktopu, a skrivene (display: none) u mobilnom okviru (375 px), i tamo nisu u tabu, accordion-u, dropdown-u, slajderu ni meniju.",
-    "Show this content on the Mobile breakpoint, or move it into a tab/accordion instead of hiding it. In Webflow an element is hidden per breakpoint with Style panel > Layout > display: none — select the breakpoint in the canvas bar and change it; display is a class style, so it applies to every element with the same class and cascades to smaller breakpoints.": "Prikaži ovaj sadržaj na Mobile breakpoint-u ili ga premesti u tab/accordion umesto da ga skrivaš. U Webflow-u se element skriva po breakpoint-u preko Style panel > Layout > display: none — izaberi breakpoint u traci iznad canvas-a i promeni ga; display je stil klase, pa važi za svaki element sa istom klasom i prenosi se na manje breakpoint-e.",
+    "Webflow sends the same HTML to every device, so this content is still in the page's code on mobile (hidden with display: none) and Google indexes it. Google's rule that the mobile page must have the same content as desktop applies only to sites that send phones different HTML (dynamic serving or a separate mobile URL). These items are visible on desktop but hidden in the mobile frame (375 px), and not inside a tab, accordion, dropdown, slider or menu there, so visitors on a phone don't see them. Listed as a note; it does not affect the score.": "Webflow šalje isti HTML svim uređajima, pa je ovaj sadržaj i na mobilnom u kodu stranice (sakriven sa display: none) i Google ga indeksira. Google-ovo pravilo da mobilna stranica mora da ima isti sadržaj kao desktop važi samo za sajtove koji telefonu šalju drugačiji HTML (dynamic serving ili poseban mobilni URL). Ove stavke su vidljive na desktopu, a sakrivene u mobilnom okviru (375 px), i tamo nisu u tabu, accordion-u, dropdown-u, slajderu ili meniju, pa ih posetioci na telefonu ne vide. Navedeno kao napomena; ne utiče na skor.",
+    "If this content matters to visitors on a phone, show it on the Mobile breakpoint or move it into a tab/accordion (in Webflow: Style panel > Layout > display, with the breakpoint selected in the canvas bar; display is a class style, so it applies to every element with the same class and cascades to smaller breakpoints). If mobile shows the same thing in another way, nothing needs to change; an image shown on mobile as an inline SVG is matched here when the SVG has the same text in aria-label (role=\"img\" aria-label=\"…\"), which screen readers also read.": "Ako je ovaj sadržaj bitan posetiocima na telefonu, prikaži ga na Mobile breakpoint-u ili ga premesti u tab/accordion (u Webflow-u: Style panel > Layout > display, uz izabran breakpoint u traci iznad canvas-a; display je stil klase, pa važi za sve elemente sa istom klasom i prenosi se na manje breakpoint-e). Ako mobilni prikazuje isto na drugi način, ništa ne treba menjati; slika koja je na mobilnom prikazana kao inline SVG ovde se prepoznaje kada SVG ima isti tekst u aria-label (role=\"img\" aria-label=\"…\"), koji čitaju i čitači ekrana.",
     "Mobile shows the same content as desktop ({0} items compared)": "Mobilni prikazuje isti sadržaj kao desktop (upoređeno stavki: {0})",
     "Same content on mobile as on desktop": "Isti sadržaj na mobilnom kao na desktopu",
     "Tap target is too small and too close to another ({0} px)": "Element za dodir je premali i preblizu drugom ({0} px)",
