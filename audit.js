@@ -604,7 +604,7 @@
   var robotsTxtPromise = null;
   function getRobotsTxt() {
     if (!robotsTxtPromise) {
-      robotsTxtPromise = fetch(LOC.origin + '/robots.txt', { cache: 'no-store', credentials: 'same-origin' }).then(function (r) {
+      robotsTxtPromise = crawlerFetch(LOC.origin + '/robots.txt', { cache: 'no-store' }, function (r) { return r.status >= 400; }).then(function (r) {
         if (r.ok) return r.text().then(function (t) { return { status: r.status, text: t }; });
         return { status: r.status, text: null };
       }).catch(function () { return { error: CSP_OR_NETWORK }; });
@@ -822,17 +822,62 @@
   var ISO_3166_1 = 'AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW'.split(' ');
   var ISO_15924 = 'Adlm Afak Aghb Ahom Arab Aran Armi Armn Avst Bali Bamu Bass Batk Beng Bhks Blis Bopo Brah Brai Bugi Buhd Cakm Cans Cari Cham Cher Cirt Copt Cprt Cyrl Cyrs Deva Dsrt Dupl Egyd Egyh Egyp Elba Ethi Geok Geor Glag Goth Gran Grek Gujr Guru Hanb Hang Hani Hano Hans Hant Hatr Hebr Hira Hluw Hmng Hrkt Hung Inds Ital Jamo Java Jpan Jurc Kali Kana Khar Khmr Khoj Kitl Kits Knda Kore Kpel Kthi Lana Laoo Latf Latg Latn Leke Lepc Limb Lina Linb Lisu Loma Lyci Lydi Mahj Mand Mani Marc Maya Mend Merc Mero Mlym Modi Mong Moon Mroo Mtei Mult Mymr Narb Nbat Newa Nkgb Nkoo Nshu Ogam Olck Orkh Orya Osge Osma Palm Pauc Perm Phag Phli Phlp Phlv Phnx Piqd Plrd Prti Qaaa Qabx Rjng Roro Runr Samr Sara Sarb Saur Sgnw Shaw Shrd Sidd Sind Sinh Sora Sund Sylo Syrc Syre Syrj Syrn Tagb Takr Tale Talu Taml Tang Tavt Telu Teng Tfng Tglg Thaa Thai Tibt Tirh Ugar Vaii Visp Wara Wole Xpeo Xsux Yiii Zinh Zmth Zsye Zsym Zxxx Zyyy Zzzz'.split(' ');
 
+  // 14.12.2026: pages are requested the way a search engine requests them — WITHOUT the visitor's cookies or login
+  // (credentials: 'omit'). With the cookies a site can answer differently (honeybook.com: a saved country choice
+  // redirects /pricing to /au/pricing, which Googlebot never gets). Only when the answer without cookies is bad and the
+  // same request WITH them is fine (a staging site behind a password, a page behind a login), the answer with cookies is
+  // used for the checks and the URL is listed in one note, so the difference is shown instead of hidden.
+  var cookieDiffs = [], cookieDiffFinding = null;
+  function respLabel(r) { return r.type === 'opaqueredirect' ? 'a redirect' : (r.redirected ? 'a redirect to ' + r.url : 'HTTP ' + r.status); }
+  function noteCookieDiff(url, without, withC) {
+    var line = url + ' — without cookies: ' + respLabel(without) + ', with your cookies: ' + respLabel(withC);
+    if (cookieDiffs.indexOf(line) > -1) return;
+    cookieDiffs.push(line);
+    var title = 'Pages that answer differently without your browser\'s cookies (' + cookieDiffs.length + ')';
+    if (!cookieDiffFinding) {
+      cookieDiffFinding = addFinding({ category: 'Technical / crawlability', severity: 'info', noScore: true, title: title,
+        description: cookieDiffs.join('\n'),
+        why: 'The tool requests pages the way a search engine does: without your cookies or login. These URLs only work with them (for example a staging site behind a password, or a page behind a login), so the checks used the answer you get. A search engine gets the answer without cookies.',
+        fix: 'Nothing to do on a password-protected staging site. On the live site, check that these pages open in a private (incognito) window: what you see there is what search engines get.', element: null });
+    } else {
+      cookieDiffFinding.title = title;
+      cookieDiffFinding.description = cookieDiffs.join('\n');
+    }
+  }
+  // isBad(response) decides whether the answer without cookies needs a second look with them.
+  function crawlerFetch(url, opts, isBad) {
+    var withOpts = function (cred) { var o = {}; for (var k in opts) o[k] = opts[k]; o.credentials = cred; return o; };
+    return fetch(url, withOpts('omit')).then(function (r) {
+      if (!isBad(r)) return r;
+      return fetch(url, withOpts('same-origin')).then(function (r2) {
+        if (isBad(r2)) return r;                        // the same verdict either way: the search engine's answer
+        noteCookieDiff(url, r, r2);
+        return r2;
+      }, function () { return r; });
+    });
+  }
+  // 14.12.2026: fetched HTML is parsed the way a browser with JavaScript on parses it. DOMParser parses as if scripting
+  // were off: the content of <noscript> then becomes real elements, and an <iframe>/<img> in a <noscript> inside <head>
+  // (the Google Tag Manager fallback, honeybook.com) closes <head> early, so every tag after it (hreflang, canonical,
+  // stylesheets) seemed to be in <body>. In a browser, and in Google's Chrome-based rendering, <noscript> content is
+  // only text. The <noscript> elements are kept, empty; <script>, <style>, comments and other raw-text blocks are
+  // skipped as a whole, so a "<noscript>" written inside them is not touched.
+  function parseHtmlLikeBrowser(html) {
+    var clean = String(html || '').replace(/<!--[\s\S]*?-->|<(script|style|textarea|title|xmp)\b[^>]*>[\s\S]*?<\/\1\s*>|<noscript\b([^>]*)>[\s\S]*?<\/noscript\s*>/gi,
+      function (m, raw, nsAttrs) { return raw || nsAttrs === undefined || m.slice(0, 4) === '<!--' ? m : '<noscript' + nsAttrs + '></noscript>'; });
+    return new DOMParser().parseFromString(clean, 'text/html');
+  }
   // The page's ORIGINAL HTML (what the server sends, before any JavaScript runs) — fetched once and shared.
   var rawDocPromise = null;
   function getRawDoc() {
     if (!rawDocPromise) {
-      rawDocPromise = fetch(LOC.href, { cache: 'no-store', credentials: 'same-origin' }).then(function (r) {
+      rawDocPromise = crawlerFetch(LOC.href, { cache: 'no-store' }, function (r) { return !r.ok; }).then(function (r) {
         if (!r.ok) return { error: 'the server answered HTTP ' + r.status + ' to the request for the original HTML' };
         var refreshHeader = r.headers.get('refresh') || '';
         return r.text().then(function (t) {
           // DOMParser builds an inert document: nothing in it loads or runs (innerHTML on a detached <div> would still start
           // downloading every <img> and fire its onload handlers on the live site).
-          return { html: t, doc: new DOMParser().parseFromString(t, 'text/html'), refreshHeader: refreshHeader };
+          return { html: t, doc: parseHtmlLikeBrowser(t), refreshHeader: refreshHeader };
         });
       }).catch(function () { return { error: CSP_OR_NETWORK }; });
     }
@@ -1225,13 +1270,13 @@
     if (!toCheck.length) { finish(); return; }
     var left = toCheck.length;
     runLimited(toCheck, 4, function (t, slotDone) {
-      fetch(t.url, { cache: 'no-store', credentials: 'same-origin' }).then(function (r) {
+      crawlerFetch(t.url, { cache: 'no-store' }, function (r) { return !r.ok || (r.redirected && pageKey(r.url) !== t.key); }).then(function (r) {
         if (!r.ok) { broken.push(t.lang + ' → ' + t.url + ' — HTTP ' + r.status); return null; }
         if (r.redirected && pageKey(r.url) !== t.key) { broken.push(t.lang + ' → ' + t.url + ' — redirects to ' + r.url); return null; }
         return r.text();
       }).then(function (html) {
         if (html == null) return;
-        var d = new DOMParser().parseFromString(html, 'text/html');
+        var d = parseHtmlLikeBrowser(html);
         var back = hreflangLinks(d).filter(inHeadOf(d)).some(function (l) { return selfKeys.indexOf(pageKey(l.getAttribute('href') || '', t.url)) > -1; });
         if (!back) noReturn.push(t.lang + ' → ' + t.url);
         var c = canonicalLinks(d).filter(inHeadOf(d))[0];
@@ -2372,9 +2417,9 @@
 
     // 1) X-Robots-Tag response header (can block indexing without anything visible in the HTML)
     try {
-      var reqOpts = { cache: 'no-store', credentials: 'same-origin' };
-      fetch(LOC.href, Object.assign({ method: 'HEAD' }, reqOpts)).then(function (r) {
-        return (r.status === 405 || r.status === 501) ? fetch(LOC.href, Object.assign({ method: 'GET' }, reqOpts)) : r;
+      var reqOpts = { cache: 'no-store' }, badX = function (r) { return r.status >= 400; };
+      crawlerFetch(LOC.href, Object.assign({ method: 'HEAD' }, reqOpts), badX).then(function (r) {
+        return (r.status === 405 || r.status === 501) ? crawlerFetch(LOC.href, Object.assign({ method: 'GET' }, reqOpts), badX) : r;
       }).then(function (r) {
         if (!r) return;
         if (r.status >= 400) { reportCheckSkipped('X-Robots-Tag header check', ['the server answered HTTP ' + r.status + ' to the header request']); return; }
@@ -2429,7 +2474,7 @@
           return Promise.resolve([]);
         }
         sitemapFetches++;
-        return fetch(u, { cache: 'no-store', credentials: 'same-origin' }).then(function (r) {
+        return crawlerFetch(u, { cache: 'no-store' }, function (r) { return !r.ok; }).then(function (r) {
           if (!r.ok) {
             if (!isRoot) { sitemapPartial = true; sitemapReasons.push('a sitemap file (' + u.replace(/^https?:\/\/[^\/]+/, '').slice(0, 60) + ') answered HTTP ' + r.status); }
             return null;
@@ -2739,17 +2784,29 @@
     // don't support HEAD properly.
     function linkStatus(url) {
       // 20 s per request: no answer = not checked (reported as such), never "fine".
-      var mk = function (method) {
+      var mk = function (method, cred) {
         var ctl = typeof AbortController === 'function' ? new AbortController() : null;
         var t = ctl ? setTimeout(function () { ctl.abort(); }, 20000) : null;
-        var opts = { method: method, redirect: 'manual', cache: 'no-store', credentials: 'same-origin' };
+        var opts = { method: method, redirect: 'manual', cache: 'no-store', credentials: cred };
         if (ctl) opts.signal = ctl.signal;
         return fetch(url, opts).then(function (r) { if (t) clearTimeout(t); return r; }, function (e) { if (t) clearTimeout(t); throw e; });
       };
-      return mk('HEAD').then(function (r) {
-        if (r.type === 'opaqueredirect' || r.status < 400) return r;
-        return mk('GET');
-      }, function () { return mk('GET'); });
+      var withCred = function (cred) {
+        return mk('HEAD', cred).then(function (r) {
+          if (r.type === 'opaqueredirect' || r.status < 400) return r;
+          return mk('GET', cred);
+        }, function () { return mk('GET', cred); });
+      };
+      // 14.12.2026: without the visitor's cookies first (as a search engine asks); see crawlerFetch.
+      var bad = function (r) { return r.type === 'opaqueredirect' || r.status >= 300; };
+      return withCred('omit').then(function (r) {
+        if (!bad(r)) return r;
+        return withCred('same-origin').then(function (r2) {
+          if (bad(r2)) return r;
+          noteCookieDiff(url, r, r2);
+          return r2;
+        }, function () { return r; });
+      });
     }
     runLimited(toCheck, 4, function (item, done) {
       auditPending++;
@@ -3701,7 +3758,7 @@
         var authorUrl = authorObj && authorObj.url;
         if (authorUrl) {
           try {
-            fetch(authorUrl, { method: 'HEAD' }).then(function (r) {
+            crawlerFetch(authorUrl, { method: 'HEAD' }, function (r) { return r.status >= 400; }).then(function (r) {
               if (r.status === 404) {
                 addFinding({ category: 'AEO - Structured data (Schema.org)', group: 'aeo', severity: 'error',
                   title: 'Author link in the Article schema leads to a 404',
@@ -6596,6 +6653,12 @@
     "All third-party scripts ({0}) have async/defer (not counting Webflow's own scripts)": "Svi skriptovi trećih strana ({0}) imaju async/defer (bez Webflow-ovih sopstvenih skripti)",
     "All third-party scripts ({0}) have async/defer": "Svi skriptovi trećih strana ({0}) imaju async/defer",
     "No score impact": "Ne utiče na skor",
+    "Pages that answer differently without your browser's cookies ({0})": "Stranice koje bez kolačića iz tvog browsera odgovaraju drugačije ({0})",
+    "{0} — without cookies: {1}, with your cookies: {2}": "{0} — bez kolačića: {1}, sa tvojim kolačićima: {2}",
+    "a redirect": "preusmeravanje",
+    "a redirect to {0}": "preusmeravanje na {0}",
+    "The tool requests pages the way a search engine does: without your cookies or login. These URLs only work with them (for example a staging site behind a password, or a page behind a login), so the checks used the answer you get. A search engine gets the answer without cookies.": "Alat traži stranice onako kako ih traži pretraživač: bez tvojih kolačića i prijave. Ovi URL-ovi rade samo sa njima (na primer staging sajt zaštićen lozinkom ili stranica iza prijave), pa su provere koristile odgovor koji dobijaš ti. Pretraživač dobija odgovor bez kolačića.",
+    "Nothing to do on a password-protected staging site. On the live site, check that these pages open in a private (incognito) window: what you see there is what search engines get.": "Na staging sajtu zaštićenom lozinkom ništa ne treba raditi. Na živom sajtu proveri da li se ove stranice otvaraju u privatnom (incognito) prozoru: ono što tamo vidiš dobijaju i pretraživači.",
     "This text is hidden when the page loads. Google indexes it and ranks it normally, and its spam policies allow content that is shown and hidden for visitors (tabs, accordions, sliders, tooltips); hidden text counts as spam only when it is placed solely to manipulate search engines. AI crawlers that don't run JavaScript still read it in the HTML. The tool skips the menus, popups, tabs, accordions and sliders it recognises, but it can't tell content a script shows on a click, hover or switch from content that is never shown. Listed as a note; it does not affect the score.": "Ovaj tekst je sakriven kada se stranica učita. Google ga indeksira i rangira normalno, a njegova pravila o spamu dozvoljavaju sadržaj koji se posetiocima prikazuje i sakriva (tabovi, accordion-i, slajderi, tooltip-ovi); skriveni tekst je spam samo kad je postavljen isključivo radi manipulacije pretraživačima. AI crawleri koji ne izvršavaju JavaScript ga ipak čitaju u HTML-u. Alat preskače menije, popup-e, tabove, accordion-e i slajdere koje prepozna, ali ne može da razlikuje sadržaj koji skripta prikazuje na klik, hover ili prekidač od sadržaja koji se nikad ne prikazuje. Navedeno kao napomena; ne utiče na skor.",
     "Check each block. If visitors can open it (a click, hover, switch, tab or slider), nothing needs to change. If it is never shown (a leftover, a backup or an old version), remove it, or set its Visibility to hidden (Element settings > Visibility, or a component visibility property): Webflow then leaves it out of the published HTML. A class with display: none only hides it; the text stays in the HTML.": "Proveri svaki blok. Ako posetioci mogu da ga otvore (klik, hover, prekidač, tab ili slajder), ništa ne treba menjati. Ako se nikad ne prikazuje (zaostatak, rezerva ili stara verzija), ukloni ga ili mu podesi Visibility na hidden (Element settings > Visibility ili visibility property komponente): Webflow ga tada izostavlja iz objavljenog HTML-a. Klasa sa display: none ga samo sakriva; tekst ostaje u HTML-u.",
     "Script without async/defer ({0})": "Skripta bez async/defer ({0})",
